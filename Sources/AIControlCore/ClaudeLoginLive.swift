@@ -19,10 +19,8 @@ import Glibc
 /// Recognizes Claude Code builds whose credential-storage derivation matches the reviewed builds.
 ///
 /// Claude Code updates itself often, so an exact binary pin would disable switching after almost every
-/// update. Instead the installed executable must contain the reviewed derivation of the Keychain service,
-/// account and override variables. Only a SHA-256 digest of that derivation is kept here, taken after
-/// short minified names are normalized away, so builds that differ only in those names still match and
-/// any other change fails closed until it is reviewed.
+/// update. First check the SHA-256 digest of the storage derivation after normalizing short minified
+/// names. On macOS a repackaged build can also prove its Keychain routing in an isolated run.
 enum ClaudeStorageContract {
     /// Digests of the reviewed derivations. The first is from reviewed builds 2.1.280 to 2.1.283 (2.1.284 and 2.1.296
     /// measure the same). The second is from 2.1.301,
@@ -41,9 +39,16 @@ enum ClaudeStorageContract {
         digest(in: data).map(digests.contains) ?? false
     }
 
-    static func matches(executableAt path: String) -> Bool {
+    static func matches(
+        executableAt path: String, digests: Set<String> = reviewedDigests, home: String = NSHomeDirectory()
+    ) -> Bool {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { return false }
-        return matches(data)
+        if matches(data, digests: digests) { return true }
+        #if os(macOS)
+        return ClaudeStorageBehavior(home: home).matches(path)
+        #else
+        return false
+        #endif
     }
 
     /// The digest of the single derivation in an executable, or nil when it is missing or repeated.
@@ -158,7 +163,7 @@ struct ClaudeLiveSystem {
                 defer { free(resolved) }
                 return String(cString: resolved)
             },
-            storageContractMatches: ClaudeStorageContract.matches(executableAt:)
+            storageContractMatches: { ClaudeStorageContract.matches(executableAt: $0) }
         )
     }
 

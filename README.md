@@ -368,9 +368,16 @@ and the account profile in `~/.claude.json`. A switch:
 
 Before touching anything, AI Control checks that the installed Claude Code stores
 its login the way reviewed builds do, and refuses configuration overrides,
-alternate authentication and legacy credential files. When a Claude Code update
-changes how it stores its login, switching stops with a message until an AI Control
-release has reviewed that version.
+alternate authentication and legacy credential files. It first checks a digest of
+the login storage code against reviewed versions. Linux uses only this check.
+
+On macOS, if an update no longer matches a reviewed digest, AI Control runs
+`claude auth status` in a sandbox with an empty temporary home, no network and
+no access to your Keychain. A stand-in `security` tool records which account and
+service Claude asks for. The lookups must match for the default settings, a
+custom configuration directory and an invalid username. AI Control remembers
+conclusive results until the executable changes. If it can't verify the storage
+location, it refuses to switch accounts.
 
 **Codex CLI** keeps everything in `~/.codex/auth.json`. A switch re-saves the
 outgoing login (Codex rotates refresh tokens), then replaces the file in one
