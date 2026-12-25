@@ -13,20 +13,20 @@ struct ClaudeStorageBehaviorTests {
         let configured = lookup("Claude Code-credentials-6288435c")
         let fallback = lookup("Claude Code-credentials", account: "claude-code-user")
         let custom = ClaudeStorageCase.configured("/tmp/probe-config")
-        #expect(ClaudeStorageCase.standard.accepts([lookup("Claude Code"), credentials, credentials]))
-        #expect(custom.accepts([configured, lookup("Claude Code-6288435c")]))
-        #expect(ClaudeStorageCase.invalidUser.accepts([fallback]))
-        #expect(!custom.accepts([credentials]))
-        #expect(!custom.accepts([lookup("Claude Code-credentials-6288435d")]))
-        #expect(!ClaudeStorageCase.invalidUser.accepts([credentials]))
-        #expect(!ClaudeStorageCase.standard.accepts([]))
-        #expect(!ClaudeStorageCase.standard.accepts([lookup("Claude Code")]))
+        #expect(ClaudeStorageCase.standard.accepts([lookup("Claude Code"), credentials, credentials]) == true)
+        #expect(custom.accepts([configured, lookup("Claude Code-6288435c")]) == true)
+        #expect(ClaudeStorageCase.invalidUser.accepts([fallback]) == true)
+        #expect(custom.accepts([credentials]) == false)
+        #expect(custom.accepts([lookup("Claude Code-credentials-6288435d")]) == false)
+        #expect(ClaudeStorageCase.invalidUser.accepts([credentials]) == false)
+        #expect(ClaudeStorageCase.standard.accepts([]) == nil)
+        #expect(ClaudeStorageCase.standard.accepts([lookup("Claude Code")]) == nil)
         for extra in [
             lookup("Claude Code", account: "another-user"), fallback, configured, lookup("Other-credentials"),
             ["add-generic-password"], ["delete-generic-password"], ["-i"], [],
             credentials + ["-a", "other"], [credentials.joined(separator: " ")]
         ] {
-            #expect(!ClaudeStorageCase.standard.accepts([credentials, extra]))
+            #expect(ClaudeStorageCase.standard.accepts([credentials, extra]) == false)
         }
     }
 
@@ -36,7 +36,9 @@ struct ClaudeStorageBehaviorTests {
         let digest = try #require(ClaudeStorageContract.digest(of: source))
         let fixture = try ProbeFixture(beforeLookup: "# " + source)
         defer { fixture.cleanup() }
-        #expect(ClaudeStorageContract.matches(executableAt: fixture.binary, digests: [digest], home: fixture.home))
+        #expect(ClaudeStorageContract.matches(
+            executableAt: fixture.binary, digests: [digest], home: fixture.home, accountHome: fixture.home
+        ))
         #if !os(macOS)
         #expect(!ClaudeStorageContract.matches(executableAt: fixture.binary, home: fixture.home))
         #endif
@@ -49,7 +51,7 @@ struct ClaudeStorageBehaviorTests {
         let fixture = try ProbeFixture()
         defer { fixture.cleanup() }
         let start = ContinuousClock.now
-        try #require(ClaudeStorageContract.matches(executableAt: fixture.binary, home: fixture.home))
+        try #require(ClaudeStorageContract.matches(executableAt: fixture.binary, home: fixture.home, accountHome: fixture.home))
         print("Accepted fake Claude storage check: \(start.duration(to: .now))")
         #expect(Set(fixture.runs).count == 3)
         fixture.expectCleanedUp()
@@ -65,10 +67,11 @@ struct ClaudeStorageBehaviorTests {
         let count = fixture.runs.count
         #expect(!fixture.probe.matches(fixture.binary))
         #expect(fixture.runs.count == count)
+        #expect(try fixture.cacheEntry()?.hasSuffix(":no") == true)
     }
 
-    @Test("Missing calls and extra arguments cannot be mistaken for successful lookups", arguments: [
-        "exit 1", "security 'find-generic-password -a probe-user -w -s Claude Code-credentials'",
+    @Test("Unexpected arguments cannot be mistaken for successful lookups", arguments: [
+        "security 'find-generic-password -a probe-user -w -s Claude Code-credentials'",
         "security 'add-generic-password' 'x\nfind-generic-password' ''", "security -i"
     ])
     func badCalls(script: String) throws {
@@ -104,6 +107,63 @@ struct ClaudeStorageBehaviorTests {
         #expect(try String(contentsOfFile: fixture.home + "/Library/Keychains/item") == "stand-in")
     }
 
+    @Test("A direct Keychain access ends the probe even if it would make correct lookups", arguments: [
+        "stand in home/Library/Keychains", "account home/Library/Keychains", "resolved folder"
+    ])
+    func folderKill(path: String) throws {
+        // The shell itself must touch the file; a separate cat would kill only that child.
+        let fixture = try ProbeFixture(beforeLookup: "[ -r \"$root/\(path)/item\" ] || :\n: > \"$root/survived\"")
+        defer { fixture.cleanup() }
+        let target = fixture.root + "/resolved folder"
+        try FileManager.default.createDirectory(atPath: fixture.accountHome + "/Library", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: false)
+        try "stand-in".write(toFile: target + "/item", atomically: false, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: fixture.accountHome + "/Library/Keychains", withDestinationPath: target)
+        var probe = fixture.probe
+        probe.accountHome = fixture.accountHome
+        #expect(!probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: fixture.root + "/survived"))
+        #expect(try fixture.cacheEntry() == nil)
+    }
+
+    @Test("The real security tool cannot start, even for help")
+    func securityExec() throws {
+        let fixture = try ProbeFixture(beforeLookup: #"""
+        /usr/bin/security help
+        printf '%s\n' "$?" >> "$root/exec-status"
+        """#)
+        defer { fixture.cleanup() }
+        #expect(fixture.probe.matches(fixture.binary))
+        let status = fixture.root + "/exec-status"
+        #expect(try String(contentsOfFile: status) == "126\n126\n126\n")
+        // Control: with only this rule removed, the harmless help command can start.
+        var control = fixture.probe
+        control.profile = control.profile.replacingOccurrences(of: #"(deny process-exec (literal "/usr/bin/security"))"#, with: "")
+        try fixture.mode(0o750)
+        #expect(control.matches(fixture.binary))
+        #expect(try !String(contentsOfFile: status).hasSuffix("126\n"))
+    }
+
+    @Test("Security services are denied without killing normal auth status")
+    func serviceRules() throws {
+        let fixture = try ProbeFixture()
+        defer { fixture.cleanup() }
+        let profile = fixture.probe.profile
+        let kill = try #require(profile.range(of: "(with send-signal SIGKILL)"))
+        let start = try #require(profile.range(of: "(deny mach-lookup"))
+        let folders = profile[kill.upperBound..<start.lowerBound]
+        #expect(folders.contains(#"(subpath "/Library/Keychains")"#))
+        #expect(folders.contains(#"(subpath "/System/Library/Keychains")"#))
+        let end = try #require(profile.range(of: "(deny process-exec"))
+        let services = profile[start.upperBound..<end.lowerBound]
+        #expect(!services.contains("send-signal"))
+        #expect(services.contains(#"(global-name "com.apple.SecurityServer")"#))
+        for prefix in ["com.apple.securityd", "com.apple.security.", "com.apple.ctkd."] {
+            #expect(services.contains("(global-name-prefix \"\(prefix)\")"))
+        }
+    }
+
     @Test("A sandbox that starts but allows the canary never starts Claude or caches the failure")
     func canary() throws {
         let fixture = try ProbeFixture()
@@ -111,8 +171,9 @@ struct ClaudeStorageBehaviorTests {
         var probe = fixture.probe
         probe.profile = "(version 1) (allow default)"
         #expect(!probe.matches(fixture.binary))
+        #expect(!fixture.probe.matches(fixture.binary))
         #expect(fixture.runs.isEmpty)
-        #expect(fixture.probe.matches(fixture.binary))
+        #expect(try fixture.cacheEntry() == nil)
     }
 
     @Test("A launch error is not cached")
@@ -126,7 +187,84 @@ struct ClaudeStorageBehaviorTests {
         #expect(fixture.probe.matches(fixture.binary))
     }
 
-    @Test("Timeout kills a process that ignores TERM without remembering the failure")
+    @Test("A single deadline covers all three status checks")
+    func sharedDeadline() throws {
+        let fixture = try ProbeFixture(beforeLookup: "/bin/sleep 0.55")
+        defer { fixture.cleanup() }
+        var probe = fixture.probe
+        #expect(probe.timeout == 20)
+        probe.timeout = 1.5
+        #expect(!probe.matches(fixture.binary))
+        #expect(!fixture.runs.isEmpty)
+        #expect(try fixture.cacheEntry() == nil)
+    }
+
+    @Test("The program inherits a live alarm even without the parent watchdog")
+    func independentAlarm() throws {
+        let fixture = try ProbeFixture(afterLookup: "exec /usr/bin/perl -e 'exit(alarm(0) > 0 ? 1 : 2)'")
+        defer { fixture.cleanup() }
+        #expect(fixture.probe.matches(fixture.binary))
+    }
+
+    @Test("An inconclusive check can succeed five minutes later without a restart")
+    func retryAfterCooldown() throws {
+        let fixture = try ProbeFixture(beforeLookup: #"if [ ! -e "$root/failed" ]; then : > "$root/failed"; exit 1; fi"#)
+        defer { fixture.cleanup() }
+        let start = ContinuousClock.now
+        var probe = fixture.probe
+        probe.now = { start }
+        #expect(!probe.matches(fixture.binary))
+        probe.now = { start + .seconds(299) }
+        #expect(!probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 1)
+        #expect(try fixture.cacheEntry() == nil)
+        probe.now = { start + .seconds(300) }
+        #expect(probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 4)
+        #expect(try fixture.cacheEntry()?.hasSuffix(":yes") == true)
+    }
+
+    @Test("A running check stays reserved even if five minutes elapse")
+    func inProgress() async throws {
+        let fixture = try ProbeFixture(beforeLookup: #"if [ "$which" = standard ]; then /bin/sleep 1; fi"#)
+        defer { fixture.cleanup() }
+        let first = Task.detached { fixture.probe.matches(fixture.binary) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while fixture.runs.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fixture.runs.count == 1)
+        var concurrent = fixture.probe
+        concurrent.now = { .now + .seconds(301) }
+        #expect(!concurrent.matches(fixture.binary))
+        #expect(await first.value)
+        #expect(fixture.runs.count == 3)
+    }
+
+    @Test("Missing evidence suppresses immediate retries and is never stored", arguments: [
+        "exit 1", #"security find-generic-password -a "$USER" -w -s 'Claude Code'; exit 1"#
+    ])
+    func missingEvidence(script: String) throws {
+        let fixture = try ProbeFixture(beforeLookup: script)
+        defer { fixture.cleanup() }
+        #expect(!fixture.probe.matches(fixture.binary))
+        #expect(!fixture.probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 1)
+        #expect(try fixture.cacheEntry() == nil)
+        fixture.expectCleanedUp()
+    }
+
+    @Test("Correct lookups followed by an error or signal are inconclusive", arguments: ["exit 2", "kill -KILL $$"])
+    func abnormalExit(script: String) throws {
+        let fixture = try ProbeFixture(afterLookup: script)
+        defer { fixture.cleanup() }
+        #expect(!fixture.probe.matches(fixture.binary))
+        #expect(!fixture.probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 1)
+        #expect(try fixture.cacheEntry() == nil)
+    }
+
+    @Test("Timeout kills a process that ignores TERM and suppresses immediate retries for this identity")
     func timeout() throws {
         let fixture = try ProbeFixture(beforeLookup: #"""
         if [ ! -e "$root/started" ]; then
@@ -143,6 +281,10 @@ struct ClaudeStorageBehaviorTests {
         #expect(start.duration(to: .now) < .seconds(5))
         #expect(fixture.runs.count == 1)
         fixture.expectCleanedUp()
+        #expect(!fixture.probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 1)
+        #expect(try fixture.cacheEntry() == nil)
+        try fixture.mode(0o750) // ctime changes: the new identity gets another chance.
         #expect(fixture.probe.matches(fixture.binary))
     }
 
@@ -187,6 +329,12 @@ struct ClaudeStorageBehaviorTests {
         try setTime(stamp.addingTimeInterval(1))
         #expect(probe.matches(fixture.binary))
         #expect(fixture.runs.count == 18)
+        var info = stat()
+        try #require(lstat(fixture.binary, &info) == 0)
+        #expect(try fixture.cacheEntry()?.hasPrefix("v2:\(info.st_dev):") == true)
+        try fixture.mode(0o750)
+        #expect(probe.matches(fixture.binary))
+        #expect(fixture.runs.count == 21)
     }
     #endif
 }
@@ -196,14 +344,22 @@ private struct ProbeFixture {
     var home: String { root + "/stand in home" }
     var binary: String { root + "/claude" }
     #if os(macOS)
-    var probe: ClaudeStorageBehavior { .init(home: home) }
+    var accountHome: String { root + "/account home" }
+    var probe: ClaudeStorageBehavior { .init(home: home, accountHome: home) }
+
+    func cacheEntry() throws -> String? {
+        let directory = ClaudeLiveSystem.dataDirectory(home: home, environment: [:])
+        guard FileManager.default.fileExists(atPath: directory),
+              let name = try FileManager.default.contentsOfDirectory(atPath: directory).first else { return nil }
+        return try String(contentsOfFile: directory + "/" + name)
+    }
     #endif
     var runs: [String] {
         let log = try? String(contentsOfFile: root + "/runs")
         return log?.split(separator: "\n").map(String.init) ?? []
     }
 
-    init(beforeLookup: String = "") throws {
+    init(beforeLookup: String = "", afterLookup: String = "exit 1") throws {
         root = try PrivateTemporaryDirectory.create(prefix: "storage-tests")
         try FileManager.default.createDirectory(atPath: home + "/Library/Keychains", withIntermediateDirectories: true)
         try "stand-in".write(toFile: home + "/Library/Keychains/item", atomically: false, encoding: .utf8)
@@ -230,7 +386,7 @@ private struct ProbeFixture {
         [ $? = 44 ] || exit 2
         security find-generic-password -a "$account" -w -s "Claude Code-credentials$suffix"
         [ $? = 44 ] || exit 2
-        exit 1
+        \#(afterLookup)
         """#
         try script.write(toFile: binary, atomically: false, encoding: .utf8)
         try mode(0o700)

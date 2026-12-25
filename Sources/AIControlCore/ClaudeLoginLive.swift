@@ -40,12 +40,13 @@ enum ClaudeStorageContract {
     }
 
     static func matches(
-        executableAt path: String, digests: Set<String> = reviewedDigests, home: String = NSHomeDirectory()
+        executableAt path: String, digests: Set<String> = reviewedDigests,
+        home: String = NSHomeDirectory(), accountHome: String? = nil
     ) -> Bool {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { return false }
         if matches(data, digests: digests) { return true }
         #if os(macOS)
-        return ClaudeStorageBehavior(home: home).matches(path)
+        return ClaudeStorageBehavior(home: home, accountHome: accountHome).matches(path)
         #else
         return false
         #endif

@@ -18,7 +18,8 @@ enum ClaudeStorageCase {
     }
 
     /// Accept only the observed lookup forms, never a write, interactive command or extra flag.
-    func accepts(_ records: [[String]]) -> Bool {
+    /// Missing evidence is inconclusive (nil), not a known violation.
+    func accepts(_ records: [[String]]) -> Bool? {
         let account: String
         let suffix: String
         switch self {
@@ -29,28 +30,46 @@ enum ClaudeStorageCase {
         let lookup = ["find-generic-password", "-a", account, "-w", "-s"]
         let credentials = lookup + ["Claude Code-credentials" + suffix]
         let companion = lookup + ["Claude Code" + suffix]
-        return records.contains(credentials) && records.allSatisfy { $0 == credentials || $0 == companion }
+        guard records.allSatisfy({ $0 == credentials || $0 == companion }) else { return false }
+        return records.contains(credentials) ? true : nil
     }
 }
 
 #if os(macOS)
 import Darwin
+import os
 
 struct ClaudeStorageBehavior {
+    private enum Attempt: Sendable {
+        case running
+        case retryAfter(ContinuousClock.Instant)
+    }
+    private static let attempts = OSAllocatedUnfairLock(initialState: [String: Attempt]())
+    private static let loginHome = getpwuid(getuid()).flatMap { String(validatingUTF8: $0.pointee.pw_dir) }
+
     let home: String
-    var timeout: TimeInterval = 25
+    var accountHome: String?
+    var timeout: TimeInterval = 20
+    var now: @Sendable () -> ContinuousClock.Instant = { .now }
+
+    // Only the process touching a Keychain folder is killed, not its parent. Service and
+    // /usr/bin/security attempts are blocked but not detected; normal builds contact a service.
     // Pass paths as sandbox parameters, never as profile source.
     var profile = #"""
     (version 1)
     (allow default)
     (deny network*)
-    (deny file-write* (subpath (param "HOME")))
+    (deny file-write* (subpath (param "HOME")) (subpath (param "USER_HOME")))
     (deny file-read* file-write*
-        (subpath (param "KEYCHAINS")) (subpath (param "CANARY"))
-        (subpath "/Library/Keychains") (subpath "/System/Library/Keychains")
-        (subpath (param "CLAUDE")) (literal (param "CONFIG")) (subpath (param "MANAGER")))
+        (subpath (param "CLAUDE")) (literal (param "CONFIG")) (subpath (param "MANAGER"))
+        (subpath (param "USER_CLAUDE")) (literal (param "USER_CONFIG")) (subpath (param "USER_MANAGER")))
+    (deny file-read* file-write* (with send-signal SIGKILL)
+        (subpath (param "KEYCHAINS")) (subpath (param "RESOLVED"))
+        (subpath (param "USER_KEYCHAINS")) (subpath (param "USER_RESOLVED"))
+        (subpath "/Library/Keychains") (subpath "/System/Library/Keychains") (subpath (param "CANARY")))
     (deny mach-lookup (global-name "com.apple.SecurityServer")
-        (global-name "com.apple.securityd.xpc") (global-name "com.apple.securityd"))
+        (global-name-prefix "com.apple.securityd") (global-name-prefix "com.apple.security.")
+        (global-name-prefix "com.apple.ctkd."))
     (deny process-exec (literal "/usr/bin/security"))
     """#
 
@@ -61,7 +80,20 @@ struct ClaudeStorageBehavior {
             if entry == Data((key + ":yes").utf8) { return true }
             if entry == Data((key + ":no").utf8) { return false }
         }
-        guard let accepted = try? observe(executable), identity(executable) == key else { return false }
+        // Only completed, inconclusive checks expire. Reserve the retry under the same lock.
+        let reserved = Self.attempts.withLock { attempts in
+            if let attempt = attempts[key] {
+                guard case .retryAfter(let deadline) = attempt, now() >= deadline else { return false }
+            }
+            attempts[key] = .running
+            return true
+        }
+        guard reserved else { return false }
+        guard let accepted = try? observe(executable), identity(executable) == key else {
+            Self.attempts.withLock { $0[key] = .retryAfter(now() + .seconds(300)) }
+            return false
+        }
+        defer { Self.attempts.withLock { $0[key] = nil } }
         if let cache {
             let entry = Data((key + (accepted ? ":yes" : ":no")).utf8)
             do { try cache.create(data: entry) }
@@ -75,8 +107,10 @@ struct ClaudeStorageBehavior {
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, access(path, X_OK) == 0 else { return nil }
         let time = info.st_mtimespec
+        let change = info.st_ctimespec
         // Bump the version when the observation or acceptance rules change.
-        return "v1:\(info.st_ino):\(info.st_size):\(time.tv_sec):\(time.tv_nsec):\(path)"
+        return "v2:\(info.st_dev):\(info.st_ino):\(info.st_size):\(time.tv_sec):\(time.tv_nsec):"
+            + "\(change.tv_sec):\(change.tv_nsec):\(path)"
     }
 
     private func cacheFile(_ path: String) -> ProtectedFileStore? {
@@ -91,24 +125,30 @@ struct ClaudeStorageBehavior {
         return ProtectedFileStore(path: directory + "/claude-storage-" + sha256(path))
     }
 
-    /// nil is inconclusive: never remember a failure to start, isolate or finish a probe.
+    /// nil is inconclusive: never persist a failure to start, isolate or finish a probe.
     private func observe(_ executable: String) throws -> Bool? {
+        let deadline = DispatchTime.now() + timeout
         let temporary = try PrivateTemporaryDirectory.create(prefix: "ai-control-storage")
         defer { try? FileManager.default.removeItem(atPath: temporary) }
-        guard let work = resolved(temporary), !work.contains(":"), let realHome = resolved(home) else { return nil }
+        guard let work = resolved(temporary), !work.contains(":"), let login = accountHome ?? Self.loginHome else { return nil }
         let canary = work + "/Library/Keychains"
         try FileManager.default.createDirectory(atPath: canary, withIntermediateDirectories: true)
-        let args = [
-            "-D", "HOME=" + realHome, "-D", "KEYCHAINS=" + realHome + "/Library/Keychains",
-            "-D", "CANARY=" + canary, "-D", "CLAUDE=" + realHome + "/.claude",
-            "-D", "CONFIG=" + realHome + "/.claude.json",
-            "-D", "MANAGER=" + ClaudeLiveSystem.dataDirectory(home: realHome, environment: [:]), "-p", profile
-        ]
-        // Check a readable stand-in covered by the same deny rule, never the user's Keychain.
-        let check = ["/bin/sh", "-c", #"[ -r "$1/Library" ] && ! [ -r "$1/Library/Keychains" ]"#, "check", work]
+        var args = ["-D", "CANARY=" + canary]
+        for (prefix, path) in [("", home), ("USER_", login)] {
+            guard let base = resolved(path), let target = resolved(base + "/Library/Keychains") else { return nil }
+            args += [
+                "-D", prefix + "HOME=" + base, "-D", prefix + "KEYCHAINS=" + base + "/Library/Keychains",
+                "-D", prefix + "RESOLVED=" + target, "-D", prefix + "CLAUDE=" + base + "/.claude",
+                "-D", prefix + "CONFIG=" + base + "/.claude.json",
+                "-D", prefix + "MANAGER=" + ClaudeLiveSystem.dataDirectory(home: base, environment: [:])
+            ]
+        }
+        args += ["-p", profile]
+        // Confirm the shell reached the check and was killed by the stand-in folder rule.
+        let check = ["/bin/sh", "-c", #": > started && [ -r "$1" ]"#, "check", canary]
         guard access(canary, R_OK) == 0,
-              try run(args + check, environment: ["HOME": work, "PATH": "/usr/bin:/bin"], directory: work) == 0
-        else { return nil }
+              try run(args, check, environment: ["HOME": work, "PATH": "/usr/bin:/bin"], directory: work,
+                      deadline: deadline) == -SIGKILL, access(work + "/started", F_OK) == 0 else { return nil }
 
         let cases: [ClaudeStorageCase] = [.standard, .configured(work + "/config"), .invalidUser]
         for test in cases {
@@ -132,18 +172,19 @@ struct ClaudeStorageBehavior {
                 "PATH": directory + ":/usr/bin:/bin", "DISABLE_AUTOUPDATER": "1"
             ]
             if case .configured(let config) = test { environment["CLAUDE_CONFIG_DIR"] = config }
-            let status = try run(args + [executable, "auth", "status"], environment: environment, directory: directory)
+            let status = try run(args, [executable, "auth", "status"], environment: environment,
+                                 directory: directory, deadline: deadline)
             // auth status normally exits 1 in an empty home (logged out).
             guard status == 1 || status == 0 else { return nil }
             guard resolved(calls) == calls else { return nil }
             let files = try FileManager.default.contentsOfDirectory(atPath: calls)
-            guard !files.isEmpty else { return nil }
             var records: [[String]] = []
             for file in files {
-                guard let record = try readRecord(calls + "/" + file) else { return nil }
+                guard DispatchTime.now() < deadline, let record = try readRecord(calls + "/" + file) else { return nil }
                 records.append(record)
             }
-            if !test.accepts(records) { return false }
+            guard let accepted = test.accepts(records), DispatchTime.now() < deadline else { return nil }
+            if !accepted { return false }
         }
         return true
     }
@@ -168,10 +209,16 @@ struct ClaudeStorageBehavior {
         return String(validatingUTF8: result)
     }
 
-    private func run(_ arguments: [String], environment: [String: String], directory: String) throws -> Int32 {
+    private func run(
+        _ sandbox: [String], _ command: [String], environment: [String: String], directory: String, deadline: DispatchTime
+    ) throws -> Int32 {
+        let now = DispatchTime.now()
+        guard now < deadline else { return -1 }
+        // exec preserves the alarm, so the program still times out if AI Control disappears.
+        let seconds = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999_999) / 1_000_000_000
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = arguments
+        process.arguments = sandbox + ["/usr/bin/perl", "-e", "alarm shift; exec @ARGV or exit 127", String(seconds)] + command
         process.environment = environment
         process.currentDirectoryURL = URL(fileURLWithPath: directory)
         process.standardInput = FileHandle.nullDevice
@@ -180,14 +227,13 @@ struct ClaudeStorageBehavior {
         let finished = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in finished.signal() }
         try process.run()
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
+        if finished.wait(timeout: deadline) == .timedOut {
             // Unlike runProcess, never wait indefinitely for a program that ignores SIGTERM.
             let pid = process.processIdentifier
             if process.isRunning { kill(getpgid(pid) == pid ? -pid : pid, SIGKILL) }
-            _ = finished.wait(timeout: .now() + 1)
             return -1
         }
-        return process.terminationReason == .exit ? process.terminationStatus : -1
+        return process.terminationReason == .exit ? process.terminationStatus : -process.terminationStatus
     }
 }
 #endif
