@@ -37,8 +37,8 @@ files only your user can read, and they are never sent anywhere.
   switching on.
 - **Nothing to maintain**: saved logins of accounts you are not using are renewed
   automatically by the official CLIs when needed.
-- **Safe by design**: every switch is checked first and stops before writing
-  anything if the result could be uncertain.
+- **Checked switches**: AI Control checks the login before switching and verifies
+  the result. If a Claude switch fails, it tries to restore the previous login.
 
 ## Requirements
 
@@ -259,6 +259,7 @@ Everything in the menu is also available from the terminal:
 | `aic usage` | Usage of every saved account |
 | `aic renew <name>` / `aic codex renew <name>` | Renew a saved account's login now |
 | `aic recover` | Finish or undo an interrupted Claude switch |
+| `aic recover --keep-current` | Clear a pending switch without changing Claude's current login |
 | `aic status --json [--usage]` | Saved accounts, and optionally their usage, as JSON for scripts |
 | `aic settings` | Show the refresh and automatic switching options |
 | `aic settings set <option> <value>` | Change one of them (see below) |
@@ -363,8 +364,33 @@ and the account profile in `~/.claude.json`. A switch:
   so the item's access list never changes;
 - replaces only the account-owned keys in `~/.claude.json` and leaves every other
   setting untouched;
-- records each step in a journal, so an interrupted switch can be undone with
-  `aic recover`.
+- records the old and new login fields in a journal before writing either one.
+
+If another Claude process changes unrelated settings, AI Control retries on the
+latest file. It allows about three seconds for the switch and up to three more
+for the undo, which starts immediately if needed. **Not switched** means AI
+Control left the login alone or verified that it restored it. The saved accounts
+remain available.
+
+After an interruption, `aic use`, an enabled automatic switch check, and
+`aic recover` first undo a pending switch or verify a committed one. For a
+committed switch, AI Control clears the journal without changing the login if
+the target account is still configured and the login is usable, even if Claude
+refreshed its tokens. During an undo, AI Control keeps the journal if a login
+field matches neither recorded value.
+
+When you see **Recovery required**, run `aic recover`. If it refuses, sign in
+again with Claude for the account you want, then run `aic recover --keep-current`.
+This requires a readable, usable login. If the Keychain and configuration match
+different accounts from the pending switch, `--keep-current` refuses; run
+`aic recover` instead. Otherwise it clears the journal without writing
+either login store and marks the matching saved account as active, or none if
+it isn't saved. Automatic checks and `aic use` never choose this option.
+
+`aic list`, `aic status --json` and priority order changes never run recovery.
+While recovery is pending, `aic list` exits 4 and status reports
+`claude.recoveryRequired: true`, `available: false` and an empty `logins` list.
+The `recoveryRequired` field is omitted otherwise.
 
 Before touching anything, AI Control checks that the installed Claude Code stores
 its login the way reviewed builds do, and refuses configuration overrides,
@@ -392,8 +418,8 @@ temporary `CLAUDE_CONFIG_DIR` (with its own Keychain item) or `CODEX_HOME` —
 with one tiny request, and the rotated login is saved before the directory is
 removed. Your live login and settings are never touched.
 
-Anything uncertain — an unknown build, an unsaved live login, a concurrent
-change — stops the switch before it writes anything.
+An unknown build or an unsaved live Claude login stops a switch before AI
+Control writes the target login.
 
 ## Limitations
 

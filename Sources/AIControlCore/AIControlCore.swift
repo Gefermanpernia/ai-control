@@ -242,13 +242,15 @@ final class ControlStore: ObservableObject {
         case .reLoginNeeded:
             return .init(text: "\(name) needs a new login. Sign in with Claude, then save it again.", offersRecovery: false)
         case .recoveryRequired:
-            return .init(text: "A previous switch did not finish. Run recovery before switching.", offersRecovery: true)
+            let message = alias == nil ? ClaudeLoginAppAdapter.recoveryGuidance
+                : "Claude's switch could not be verified. Run recovery to check the pending switch."
+            return .init(text: message, offersRecovery: true)
         case .backendUnavailable:
             return .init(text: "Claude login switching is not available in this build.", offersRecovery: false)
         case .postCommitCleanupUncertain:
             return .init(text: "\(name) may be applied, but cleanup was not confirmed. Run recovery to check.", offersRecovery: true)
         case .notApplied(let cause):
-            return .init(text: "Not switched. Claude's login was not changed. Cause: \(cause).", offersRecovery: false)
+            return .init(text: "Not switched. Claude's login was unchanged or restored. Cause: \(cause).", offersRecovery: false)
         case .unverifiedFailure:
             return .init(text: alias == nil
                          ? "Recovery could not be verified. Credentials may still need recovery."
@@ -377,16 +379,24 @@ final class ControlStore: ObservableObject {
         isLoadingClaudeUsage = true
         return Task { @MainActor [claudeAdapter] in
             defer { isLoadingClaudeUsage = false }
-            let loaded = await claudeAdapter.usage()
-            claudeUsage = loaded
+            claudeUsage = await claudeAdapter.usage()
             guard !isDemo, claudeActivity == .idle else { return }
             let current = settingsSource()
             guard current.switching(.claude), !background || current.backgroundRefreshActive else { return }
             claudeActivity = .loading
             defer { claudeActivity = .idle }
-            let adapter = AutoSwitchProvider.claude(claudeAdapter)
-            await applyAutoSwitch(.init(name: adapter.name, kind: adapter.kind, accounts: adapter.accounts,
-                                        usage: { loaded }, use: adapter.use), settings: current)
+            var provider = AutoSwitchProvider.claude(claudeAdapter)
+            // A switch can be interrupted during the initial load, even if it returned usage.
+            provider.recoverPending = { @MainActor [self] in
+                let result = await claudeAdapter.recoverIfPending()
+                if result == .recoveryChecked {
+                    await applyClaudeList()
+                    claudeUsage = await claudeAdapter.usage()
+                }
+                return result
+            }
+            provider.usage = { await self.claudeUsage }
+            await applyAutoSwitch(provider, settings: current)
         }
     }
     @discardableResult

@@ -29,7 +29,7 @@ private final class SavedLoginBackend: ClaudeLoginBackend {
         if let selectionError { throw selectionError }
         state.activeAlias = alias
     }
-    func recoverPendingLogin() throws {}
+    func recoverPendingLogin(keepCurrent: Bool) throws -> Bool { true }
 }
 
 private func savedLogin(_ account: String, usable: Bool = true) throws -> ClaudeLoginSnapshot {
@@ -72,13 +72,13 @@ enum ClaudeSwitchFailure: CaseIterable {
         case .reLoginNeeded:
             return .init(text: "beta needs a new login. Sign in with Claude, then save it again.", offersRecovery: false)
         case .recoveryRequired:
-            return .init(text: "A previous switch did not finish. Run recovery before switching.", offersRecovery: true)
+            return .init(text: "Claude's switch could not be verified. Run recovery to check the pending switch.", offersRecovery: true)
         case .cleanupUncertain:
             return .init(text: "beta may be applied, but cleanup was not confirmed. Run recovery to check.", offersRecovery: true)
         case .unavailable:
             return .init(text: "Claude login switching is not available in this build.", offersRecovery: false)
         case .unverified:
-            return .init(text: "Not switched. Claude's login was not changed. Cause: UnexpectedSwitchError.", offersRecovery: false)
+            return .init(text: "Not switched. Claude's login was unchanged or restored. Cause: UnexpectedSwitchError.", offersRecovery: false)
         }
     }
 }
@@ -176,7 +176,7 @@ struct ControlStoreTests {
         #expect(store.claudeNotice?.text == "Switched Claude to beta.")
     }
 
-    @Test("Switch failures stay distinct and claim an unchanged login only before any write", arguments: ClaudeSwitchFailure.allCases)
+    @Test("Switch failures distinguish a clean refusal or verified undo from uncertain cleanup", arguments: ClaudeSwitchFailure.allCases)
     func switchFailuresStayDistinct(_ failure: ClaudeSwitchFailure) async throws {
         let store = makeStore(claudeBackend: try SavedLoginBackend(betaUsable: true, selectionError: failure.error))
         try await #require(store.reloadClaudeLogins()).value
@@ -492,6 +492,45 @@ struct ControlStoreTests {
         #expect(store.claudeNotice?.text == "Renamed alias alpha to omega.")
         if case .loaded(let state) = store.claudeLogins { #expect(state.aliases.map(\.name) == ["beta", "omega"]) }
         else { Issue.record("list not reloaded") }
+    }
+
+    @Test("Recovery refusal tells the user how to keep a fresh Claude sign-in")
+    func recoveryRefusal() async throws {
+        let fixture = try SelectionFixture()
+        defer { fixture.cleanup() }
+        let pending = try fixture.preparePendingRecovery()
+        fixture.resources.secureRoot = fixture.betaSecure.replacingOccurrences(of: "RB", with: "rotated")
+        let store = makeStore(claudeBackend: fixture.backend)
+        try await #require(store.recoverClaudeLogins()).value
+        #expect(store.claudeNotice?.text.contains("aic recover --keep-current") == true)
+        #expect(try fixture.custody.loadRecoveryRecord() == pending)
+        #expect(fixture.resources.events.isEmpty)
+    }
+
+    @Test("Automatic recovery displays and decides with fresh usage even if interrupted mid-load", arguments: [false, true])
+    func automaticRecoveryUsage(midLoad: Bool) async throws {
+        let fixture = try SelectionFixture()
+        defer { fixture.cleanup() }
+        if !midLoad { _ = try fixture.preparePendingRecovery() }
+        let counter = FetchCounter()
+        let adapter = ClaudeLoginAppAdapter(makeBackend: { fixture.backend }, services: .init(
+            liveSnapshot: { fixture.alpha2 }, renew: { $0 }, fetch: { request in
+                counter.count += 1
+                if midLoad && counter.count == 2 { _ = try fixture.preparePendingRecovery() }
+                let recovered = !fixture.resources.events.isEmpty
+                let alpha = request.value(forHTTPHeaderField: "Authorization") == "Bearer A2"
+                let usage = recovered ? (midLoad && alpha ? 100 : 10) : 1
+                return Data(#"{"five_hour":{"utilization":\#(usage)}}"#.utf8)
+            }, signIn: { _ in }))
+        var settings = AIControlSettings()
+        settings.autoSwitch.claude = true
+        let store = ControlStore(claudeLogins: adapter, codexLogins: CodexLoginAppAdapter(), settings: { settings })
+        try await #require(store.refreshClaudeUsage()).value
+        #expect(counter.count == (midLoad ? 4 : 2))
+        #expect(try fixture.custody.load().activeAlias == (midLoad ? "beta" : "alpha"))
+        #expect(store.orderedClaudeLogins.map(\.name) == ["alpha", "beta"])
+        guard case .usage(let alpha) = store.claudeUsage["alpha"] else { Issue.record("no usage after recovery"); return }
+        #expect(alpha.windows.first?.usedPercent == (midLoad ? 100 : 10))
     }
 
     @Test("Automatic checks use loaded usage once, switch only enabled idle providers, and reload the list")

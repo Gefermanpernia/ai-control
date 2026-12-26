@@ -55,9 +55,11 @@ struct AutoSwitchProvider: Sendable {
     let kind: AIControlSettings.Provider
     /// The account in use (nil when unknown) and every saved account.
     let accounts: @Sendable () async -> (current: String?, accounts: [AutoSwitchPlanner.Account])?
-    let usage: @Sendable () async -> [String: LoginUsageResult]
+    var usage: @Sendable () async -> [String: LoginUsageResult]
     /// Switches and returns nil, or returns why it did not.
     let use: @Sendable (String) async -> String?
+    /// Only an enabled check may attempt recovery. Priority commands call `accounts` alone.
+    var recoverPending: (@Sendable () async -> ClaudeLoginAppResult)?
 
     static func claude(_ adapter: ClaudeLoginAppAdapter) -> Self {
         .init(name: "Claude", kind: .claude,
@@ -67,9 +69,14 @@ struct AutoSwitchProvider: Sendable {
               },
               usage: { await adapter.usage() },
               use: { name in
-                  if case .verifiedApplied = await adapter.use(alias: name) { return nil }
-                  return "Claude or its files changed, or a switch is already running."
-              })
+                  switch await adapter.use(alias: name) {
+                  case .verifiedApplied: return nil
+                  case .notApplied(let cause): return "Cause: \(cause)."
+                  case .recoveryRequired: return "Recovery required. Run aic recover."
+                  default: return "Claude or its files changed, or a switch is already running."
+                  }
+              },
+              recoverPending: { await adapter.recoverIfPending() })
     }
 
     static func codex(_ adapter: CodexLoginAppAdapter) -> Self {
@@ -108,7 +115,15 @@ func checkAutoSwitch(_ provider: AutoSwitchProvider, settings: AIControlSettings
         .init(kind: provider.kind, outcome: outcome, line: "\(provider.name): \(text)")
     }
     guard settings.switching(provider.kind) else { return report(.off, "automatic switching is off.") }
-    guard let listed = await provider.accounts() else { return report(.unreadable, "saved accounts could not be read.") }
+    var accounts = await provider.accounts()
+    if accounts == nil, let recover = provider.recoverPending {
+        switch await recover() {
+        case .recoveryChecked: accounts = await provider.accounts()
+        case .recoveryRequired: return report(.unreadable, "Recovery required. Run aic recover.")
+        default: break
+        }
+    }
+    guard let listed = accounts else { return report(.unreadable, "saved accounts could not be read.") }
     let threshold = settings.autoSwitch.thresholdPercent
     let usage = await provider.usage()
     switch AutoSwitchPlanner.decide(current: listed.current, accounts: listed.accounts, usage: usage,

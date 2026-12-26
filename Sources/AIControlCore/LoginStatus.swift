@@ -59,12 +59,15 @@ struct LoginStatus: Codable {
         let logins: [Login]
         let installed: Bool
 
-        enum CodingKeys: String, CodingKey { case available, selected, logins, installed }
+        var recoveryRequired: Bool?
+
+        enum CodingKeys: String, CodingKey { case available, selected, logins, installed, recoveryRequired }
         func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(available, forKey: .available)
             try container.encode(installed, forKey: .installed)
             try container.encode(selected, forKey: .selected)
+            try container.encodeIfPresent(recoveryRequired, forKey: .recoveryRequired)
             try container.encode(logins, forKey: .logins)
         }
     }
@@ -188,7 +191,8 @@ func loginStatus(claude: ClaudeLoginAppAdapter, codex: CodexLoginAppAdapter, inc
             return .init(name: alias.name, needsLogin: alias.requiresReLogin, usage: usage, usageError: error)
         }, installed: installed.claude)
     } else {
-        claudeState = .init(available: false, selected: nil, logins: [], installed: installed.claude)
+        claudeState = .init(available: false, selected: nil, logins: [], installed: installed.claude,
+                            recoveryRequired: claudeList == .recoveryRequired ? true : nil)
     }
     let codexState: LoginStatus.Codex
     if case .listed(let listing) = codexList {
