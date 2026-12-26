@@ -72,13 +72,13 @@ enum ClaudeSwitchFailure: CaseIterable {
         case .reLoginNeeded:
             return .init(text: "beta needs a new login. Sign in with Claude, then save it again.", offersRecovery: false)
         case .recoveryRequired:
-            return .init(text: "A previous switch did not finish. Run recovery before switching.", offersRecovery: true)
+            return .init(text: "Claude's switch could not be verified. Run recovery to check the pending switch.", offersRecovery: true)
         case .cleanupUncertain:
             return .init(text: "beta may be applied, but cleanup was not confirmed. Run recovery to check.", offersRecovery: true)
         case .unavailable:
             return .init(text: "Claude login switching is not available in this build.", offersRecovery: false)
         case .unverified:
-            return .init(text: "Not switched. Claude's login was not changed. Cause: UnexpectedSwitchError.", offersRecovery: false)
+            return .init(text: "Not switched. Claude's login was unchanged or restored. Cause: UnexpectedSwitchError.", offersRecovery: false)
         }
     }
 }
@@ -176,7 +176,7 @@ struct ControlStoreTests {
         #expect(store.claudeNotice?.text == "Switched Claude to beta.")
     }
 
-    @Test("Switch failures stay distinct and claim an unchanged login only before any write", arguments: ClaudeSwitchFailure.allCases)
+    @Test("Switch failures distinguish a clean refusal or verified undo from uncertain cleanup", arguments: ClaudeSwitchFailure.allCases)
     func switchFailuresStayDistinct(_ failure: ClaudeSwitchFailure) async throws {
         let store = makeStore(claudeBackend: try SavedLoginBackend(betaUsable: true, selectionError: failure.error))
         try await #require(store.reloadClaudeLogins()).value

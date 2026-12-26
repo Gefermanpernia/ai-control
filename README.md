@@ -37,8 +37,8 @@ files only your user can read, and they are never sent anywhere.
   switching on.
 - **Nothing to maintain**: saved logins of accounts you are not using are renewed
   automatically by the official CLIs when needed.
-- **Safe by design**: every switch is checked first and stops before writing
-  anything if the result could be uncertain.
+- **Checked switches**: AI Control checks the login before switching and verifies
+  the result. If a Claude switch fails, it tries to restore the previous login.
 
 ## Requirements
 
@@ -363,8 +363,23 @@ and the account profile in `~/.claude.json`. A switch:
   so the item's access list never changes;
 - replaces only the account-owned keys in `~/.claude.json` and leaves every other
   setting untouched;
-- records each step in a journal, so an interrupted switch can be undone with
-  `aic recover`.
+- records the old and new login fields in a journal before writing either one.
+
+If another Claude process changes unrelated settings, AI Control retries on the
+latest file for up to about three seconds. If the switch still fails, it tries
+to restore the previous login immediately. **Not switched** means the login
+was left alone or verified as restored. The saved accounts remain available.
+
+After an interruption, `aic use`, an enabled automatic switch check, and
+`aic recover` first undo a pending switch or verify a committed one. If a login
+field matches neither recorded value (for example, after a token refresh), AI
+Control keeps the journal rather than overwriting the new login. When you see
+**Recovery required**, pause other Claude activity and run `aic recover`.
+
+`aic list`, `aic status --json` and priority order changes never run recovery.
+While recovery is pending, `aic list` exits 4 and status reports
+`claude.recoveryRequired: true`, `available: false` and an empty `logins` list.
+The `recoveryRequired` field is omitted otherwise.
 
 Before touching anything, AI Control checks that the installed Claude Code stores
 its login the way reviewed builds do, and refuses configuration overrides,
@@ -392,8 +407,8 @@ temporary `CLAUDE_CONFIG_DIR` (with its own Keychain item) or `CODEX_HOME` —
 with one tiny request, and the rotated login is saved before the directory is
 removed. Your live login and settings are never touched.
 
-Anything uncertain — an unknown build, an unsaved live login, a concurrent
-change — stops the switch before it writes anything.
+An unknown build or an unsaved live Claude login stops a switch before AI
+Control writes the target login.
 
 ## Limitations
 

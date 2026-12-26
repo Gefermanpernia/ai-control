@@ -122,9 +122,18 @@ struct ClaudeLoginResourceIO {
     let readRoots: () throws -> ClaudeLoginRoots
     let replaceSecure: (String, String, () throws -> Void) throws -> Void
     let replaceConfiguration: (String, String, () throws -> Void) throws -> Void
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var pause: (TimeInterval) -> Void = { delay in
+        // The synchronous CLI enters on the main thread; keep its run loop responsive too.
+        if Thread.isMainThread { RunLoop.current.run(until: Date(timeIntervalSinceNow: delay)) }
+        else { Thread.sleep(forTimeInterval: delay) }
+    }
 }
 
-enum ClaudeLoginSelectionError: Error { case unavailable, unknownAlias, reLoginNeeded, ambiguousOutgoing, changedRoots, cleanupUncertain }
+enum ClaudeLoginSelectionError: Error, Equatable {
+    case unavailable, unknownAlias, reLoginNeeded, ambiguousOutgoing, changedRoots, cleanupUncertain
+    case restored(String)
+}
 
 protocol ClaudeLoginBackend {
     func loadState() throws -> ClaudeLoginState
@@ -132,9 +141,8 @@ protocol ClaudeLoginBackend {
     func saveState(_ state: ClaudeLoginState) throws
     func selectAlias(_ alias: String) throws
     func recoverPendingLogin() throws
-    /// For `.use`, every failure after Claude's live login is first written is thrown as
-    /// `ClaudeLoginEnvelopeError.recoveryRequired` or `ClaudeLoginSelectionError.cleanupUncertain`; any other
-    /// error means the live login was not written.
+    /// For `.use`, any error other than `ClaudeLoginEnvelopeError.recoveryRequired` or
+    /// `ClaudeLoginSelectionError.cleanupUncertain` means the live login was not written, or verified as restored.
     func perform(command: ClaudeLoginBackendCommand, operation: (any ClaudeLoginBackend) throws -> Int32) throws -> Int32
 }
 
@@ -188,6 +196,9 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
     func selectAlias(_ alias: String) throws {
         guard let resources = selectionResources else { throw ClaudeLoginSelectionError.unavailable }
         var state = try loadState()
+        if state.journal != nil {
+            try recover(&state, resources: resources)
+        }
         guard let initialTarget = state.snapshots[alias] else { throw ClaudeLoginSelectionError.unknownAlias }
         guard initialTarget.usability == .usable else { throw ClaudeLoginSelectionError.reLoginNeeded }
         try processPreflight.requireQuiescent()
@@ -208,25 +219,25 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
         guard let target = state.snapshots[alias], target.usability == .usable else {
             throw ClaudeLoginSelectionError.reLoginNeeded
         }
-        state.journal = .init(
+        let journal = ClaudeLoginJournal(
             operationID: UUID().uuidString, source: source, target: alias, before: before,
             after: .target(target), phase: .pending
         )
+        state.journal = journal
+        let pending = state
         var prepared = false
         var committed = false
         do {
             try persist(state, permitsJournal: true) { prepared = true }
-            guard try resources.readRoots() == roots else { throw ClaudeLoginSelectionError.changedRoots }
-            let secure = try ScopedJSON(roots.secure).replacing(state.journal!.after.secure)
-            let configuration = try ScopedJSON(roots.configuration).replacing(state.journal!.after.configuration)
-            try resources.replaceSecure(roots.secure, secure, processPreflight.requireQuiescent)
-            let securePostimage = try ClaudeLoginOwnedFields.capture(resources.readRoots())
-            guard securePostimage.secure == state.journal?.after.secure else {
-                throw ClaudeLoginEnvelopeError.readbackMismatch
+            let latest = try resources.readRoots()
+            try validateSelectionRoots(latest)
+            guard latest.secure == roots.secure,
+                  try ClaudeLoginOwnedFields.capture(latest).configuration == before.configuration else {
+                throw ClaudeLoginSelectionError.changedRoots
             }
-            try resources.replaceConfiguration(roots.configuration, configuration, processPreflight.requireQuiescent)
-            let verified = try ClaudeLoginOwnedFields.capture(resources.readRoots())
-            guard verified == state.journal?.after else { throw ClaudeLoginEnvelopeError.readbackMismatch }
+            let secure = try ScopedJSON(roots.secure).replacing(journal.after.secure)
+            try resources.replaceSecure(roots.secure, secure, processPreflight.requireQuiescent)
+            try writeConfiguration(resources, roots: resources.readRoots(), journal: journal, restoring: false)
             try processPreflight.requireQuiescent()
             state.activeAlias = alias
             state.journal?.phase = .committed
@@ -235,19 +246,32 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             try persist(state, permitsJournal: true)
         } catch {
             if committed { throw ClaudeLoginSelectionError.cleanupUncertain }
-            if prepared { throw ClaudeLoginEnvelopeError.recoveryRequired }
-            throw error
+            // A failed safety check forbids further mutations. A failed custody readback can also
+            // mean the commit landed: only undo our own, still-pending operation under this lock.
+            if error is ClaudeProcessPreflightError {
+                if prepared { throw ClaudeLoginEnvelopeError.recoveryRequired }
+                throw error
+            }
+            guard var durable = try? custody.loadRecoveryRecord() else { throw ClaudeLoginEnvelopeError.recoveryRequired }
+            if !prepared && durable.journal == nil { throw error }
+            guard durable == pending else { throw ClaudeLoginEnvelopeError.recoveryRequired }
+            try recover(&durable, resources: resources)
+            throw ClaudeLoginSelectionError.restored(ClaudeLoginAppAdapter.causeName(error))
         }
     }
 
     func recoverPendingLogin() throws {
-        try processPreflight.requireQuiescent()
         var state = try loadState()
-        guard let journal = state.journal else { return }
+        guard state.journal != nil else { return }
         guard let resources = selectionResources else { throw ClaudeLoginEnvelopeError.recoveryRequired }
+        try recover(&state, resources: resources)
+    }
 
+    private func recover(_ state: inout ClaudeLoginState, resources: ClaudeLoginResourceIO) throws {
+        guard let journal = state.journal else { return }
         do {
-            let roots = try resources.readRoots()
+            try processPreflight.requireQuiescent()
+            var roots = try resources.readRoots()
             try validateSelectionRoots(roots)
             let latest = try ClaudeLoginOwnedFields.capture(roots)
             if journal.phase == .committed {
@@ -266,16 +290,13 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             if !secureChanges.isEmpty {
                 let replacement = try ScopedJSON(roots.secure).replacing(secureChanges)
                 try resources.replaceSecure(roots.secure, replacement, processPreflight.requireQuiescent)
-                guard try ClaudeLoginOwnedFields.capture(resources.readRoots()).secure == journal.before.secure else {
+                roots = try resources.readRoots()
+                guard try ClaudeLoginOwnedFields.capture(roots).secure == journal.before.secure else {
                     throw ClaudeLoginEnvelopeError.readbackMismatch
                 }
             }
             if !configurationChanges.isEmpty {
-                let replacement = try ScopedJSON(roots.configuration).replacing(configurationChanges)
-                try resources.replaceConfiguration(roots.configuration, replacement, processPreflight.requireQuiescent)
-                guard try ClaudeLoginOwnedFields.capture(resources.readRoots()).configuration == journal.before.configuration else {
-                    throw ClaudeLoginEnvelopeError.readbackMismatch
-                }
+                try writeConfiguration(resources, roots: roots, journal: journal, restoring: true)
             }
             guard try ClaudeLoginOwnedFields.capture(resources.readRoots()) == journal.before else {
                 throw ClaudeLoginEnvelopeError.readbackMismatch
@@ -284,6 +305,50 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             try persist(state, permitsJournal: true)
         } catch {
             throw ClaudeLoginEnvelopeError.recoveryRequired
+        }
+    }
+
+    /// A conflict invalidates the entire rendered file. Recheck both stores, then patch the latest
+    /// source through the same protected compare-and-replace, including when undoing a switch.
+    private func writeConfiguration(
+        _ resources: ClaudeLoginResourceIO, roots: ClaudeLoginRoots, journal: ClaudeLoginJournal, restoring: Bool
+    ) throws {
+        var current = roots
+        let target = restoring ? journal.before : journal.after
+        let deadline = resources.now() + 3
+        while true {
+            try validateSelectionRoots(current)
+            let fields = try ClaudeLoginOwnedFields.capture(current)
+            guard fields.secure == target.secure else { throw ClaudeLoginEnvelopeError.readbackMismatch }
+            let changes: [String: JSONPresence]
+            if restoring {
+                changes = try recoveryChanges(fields.configuration, before: journal.before.configuration,
+                                              after: journal.after.configuration)
+                if changes.isEmpty { return }
+            } else {
+                guard fields.configuration == journal.before.configuration else { throw ClaudeLoginSelectionError.changedRoots }
+                changes = target.configuration
+            }
+            let replacement = try ScopedJSON(current.configuration).replacing(changes)
+            let mismatch: Error
+            do {
+                try resources.replaceConfiguration(current.configuration, replacement, processPreflight.requireQuiescent)
+                mismatch = ClaudeLoginEnvelopeError.readbackMismatch
+            } catch ProtectedConfigurationError.changedBeforeCommit {
+                let remaining = deadline - resources.now()
+                guard remaining > 0 else { throw ProtectedConfigurationError.changedBeforeCommit }
+                resources.pause(min(0.1, remaining))
+                guard resources.now() < deadline else { throw ProtectedConfigurationError.changedBeforeCommit }
+                current = try resources.readRoots()
+                continue
+            } catch ProtectedConfigurationError.indeterminateAfterCommit {
+                // Never replay a rename. Keep its original cause if the owned fields didn't stick.
+                mismatch = ProtectedConfigurationError.indeterminateAfterCommit
+            }
+            let verified = try resources.readRoots()
+            try validateSelectionRoots(verified)
+            guard try ClaudeLoginOwnedFields.capture(verified) == target else { throw mismatch }
+            return
         }
     }
 
@@ -380,25 +445,22 @@ final class CommandScopedClaudeLoginBackend: ClaudeLoginBackend {
                 custody: custody, processPreflight: processPreflight,
                 currentSnapshot: { throw InvalidScope() }
             ))
-        case .save, .use:
+        case .save:
             let lock = try acquireLock()
             defer { lock.release() }
             let route = try ClaudeRoutingValidator.route(routingEvidence())
             let custody = try writeCustody(route, {})
             let initial = try custody.loadWithPresence()
-            let resources: ClaudeLoginResourceIO?
-            if case .use = command { resources = try selectionResources(route) } else { resources = nil }
             return try operation(GuardedClaudeLoginBackend(
                 custody: custody, processPreflight: processPreflight,
                 currentSnapshot: { try self.capture(route) }, commandInitialState: initial.state,
-                commandInitiallyExisting: initial.exists,
-                selectionResources: resources
+                commandInitiallyExisting: initial.exists
             ))
-        case .recover:
+        case .use, .recover:
             let lock = try acquireLock()
             defer { lock.release() }
             let route = try ClaudeRoutingValidator.route(routingEvidence())
-            try processPreflight.requireQuiescent()
+            if case .recover = command { try processPreflight.requireQuiescent() }
             let custody = try writeCustody(route, {})
             let initial: (state: ClaudeLoginState, exists: Bool)
             do {
@@ -410,7 +472,7 @@ final class CommandScopedClaudeLoginBackend: ClaudeLoginBackend {
                 custody: custody, processPreflight: processPreflight,
                 currentSnapshot: { throw InvalidScope() }, commandInitialState: initial.state,
                 commandInitiallyExisting: initial.exists,
-                selectionResources: initial.state.journal == nil ? nil : try selectionResources(route)
+                selectionResources: command == .recover && initial.state.journal == nil ? nil : try selectionResources(route)
             ))
         }
     }
@@ -450,7 +512,7 @@ enum ClaudeLoginAppResult: Equatable, Sendable {
     case recoveryRequired
     case backendUnavailable
     case postCommitCleanupUncertain
-    /// The switch stopped before Claude's live login was written; carries the cause by type and case only.
+    /// The login was not written, or verified as restored. Only the cause's type and case are exposed.
     case notApplied(String)
     case unverifiedFailure
 }
@@ -518,9 +580,7 @@ actor ClaudeLoginAppAdapter {
         } catch {
             let result = failure(error, alias: alias)
             guard result == .unverifiedFailure else { return result }
-            // `.use` reports every failure after Claude's live login is first written as recovery-required or
-            // cleanup-uncertain, so this one came before any write. A failed preparation can still leave a
-            // pending switch behind, which the next list reports.
+            // Never report a clean refusal if an uncertain preparation left a pending switch.
             if list() == .recoveryRequired { return .recoveryRequired }
             return .notApplied(Self.causeName(error))
         }
@@ -614,6 +674,12 @@ actor ClaudeLoginAppAdapter {
         return status == 0
     }
 
+    func recoverIfPending() -> ClaudeLoginAppResult {
+        let result = list()
+        guard result == .recoveryRequired else { return result }
+        return recover() == .recoveryChecked ? .recoveryChecked : .recoveryRequired
+    }
+
     func recover() -> ClaudeLoginAppResult {
         guard let backend = backend() else { return .backendUnavailable }
         do {
@@ -636,6 +702,7 @@ actor ClaudeLoginAppAdapter {
         case ClaudeLoginSelectionError.unknownAlias: return .unknownAlias
         case ClaudeLoginSelectionError.reLoginNeeded: return .reLoginNeeded(alias ?? "")
         case ClaudeLoginSelectionError.cleanupUncertain: return .postCommitCleanupUncertain
+        case ClaudeLoginSelectionError.restored(let cause): return .notApplied(cause)
         case ClaudeLoginSelectionError.unavailable: return .backendUnavailable
         case ClaudeProcessPreflightError.active: return .claudeRunning
         case ClaudeRoutingError.unsupportedBuild: return .unsupportedClaudeBuild
@@ -769,12 +836,10 @@ func runClaudeLogins(
             }
         }
     } catch ClaudeLoginEnvelopeError.recoveryRequired {
-        if command.isUse {
-            output("Recovery required before selecting another alias.")
-        } else if command.isRecover {
-            output("Recovery required; recovery did not complete.")
-        } else {
-            output("Recovery required before saving an alias.")
+        switch command {
+        case .use, .list: output("Recovery required. Run aic recover to check the pending switch.")
+        case .recover: output("Recovery required; recovery did not complete.")
+        default: output("Recovery required before saving an alias.")
         }
         return 4
     } catch ClaudeLoginSelectionError.unknownAlias {
@@ -783,6 +848,9 @@ func runClaudeLogins(
     } catch ClaudeLoginSelectionError.reLoginNeeded {
         if case .use(let alias) = command { output("Re-login needed before selecting alias \(alias).") }
         return 5
+    } catch ClaudeLoginSelectionError.restored(let cause) {
+        output("Not switched. Claude's login was restored. Cause: \(cause).")
+        return 3
     } catch ClaudeLoginSelectionError.cleanupUncertain {
         output("Blocked: selection applied but cleanup is uncertain.")
         return 3
@@ -798,11 +866,6 @@ func runClaudeLogins(
         if ProcessInfo.processInfo.environment["AI_CONTROL_DEBUG"] == "1" { output("Debug: \(String(reflecting: error))") }
         return 3
     }
-}
-
-private extension ClaudeLoginCommand {
-    var isUse: Bool { if case .use = self { return true }; return false }
-    var isRecover: Bool { if case .recover = self { return true }; return false }
 }
 
 private func use(alias: String, backend: any ClaudeLoginBackend, output: (String) -> Void) throws -> Int32 {

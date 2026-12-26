@@ -546,8 +546,8 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.resources.configurationRoot.contains(external))
     }
 
-    @Test("A retained committed journal blocks subsequent selection")
-    func retainedCommittedJournalBlocksSelection() throws {
+    @Test("Use verifies and clears a committed journal before the next selection")
+    func retainedCommittedJournalAllowsVerifiedSelection() throws {
         let fixture = try SelectionFixture()
         defer { fixture.cleanup() }
         var committed = try fixture.preparePendingRecovery()
@@ -555,14 +555,11 @@ struct ClaudeLoginManagerTests {
         committed.journal?.phase = .committed
         try fixture.custody.save(committed, permitsJournal: true)
         let managerWrites = fixture.store.updateCount
-        let resourceReads = fixture.resources.readCount
-
-        #expect(fixture.run(alias: "alpha") == 4)
-        #expect(fixture.store.updateCount == managerWrites)
-        #expect(fixture.resources.readCount == resourceReads)
-        #expect(fixture.resources.events.isEmpty)
-        #expect(try fixture.custody.loadRecoveryRecord() == committed)
-        #expect(fixture.messages == ["Recovery required before selecting another alias."])
+        #expect(fixture.run(alias: "alpha") == 0)
+        #expect(fixture.store.updateCount == managerWrites + 5)
+        #expect(fixture.resources.events == ["secure-write", "secure-readback", "configuration-write", "configuration-readback"])
+        #expect(try fixture.custody.load().activeAlias == "alpha")
+        #expect(fixture.messages == ["Applied alias alpha."])
     }
 
     @Test("Confirmed journal absence allows a later guarded selection")
@@ -623,7 +620,7 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.resources.events == ["secure-write", "secure-readback", "configuration-write", "configuration-readback", "secure-write", "secure-readback", "configuration-write", "configuration-readback"])
     }
 
-    @Test("Selection interruptions retain a readable pending journal", arguments: SelectionFailure.journalCases)
+    @Test("Unsafe or unverified rollback retains a readable pending journal", arguments: SelectionFailure.journalCases)
     func selectionFailureRetainsJournal(_ failure: SelectionFailure) throws {
         let fixture = try SelectionFixture(failure: failure)
         defer { fixture.cleanup() }
@@ -637,7 +634,7 @@ struct ClaudeLoginManagerTests {
         #expect(exit == 4)
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
         #expect(try fixture.custody.loadRecoveryRecord().activeAlias == "alpha")
-        #expect(messages == ["Recovery required before selecting another alias."])
+        #expect(messages == ["Recovery required. Run aic recover to check the pending switch."])
     }
 
     @Test("Unknown and dead targets refuse before resource writes")
@@ -776,7 +773,7 @@ struct ClaudeLoginManagerTests {
         #expect(try fixture.custody.loadRecoveryRecord() == pending)
     }
 
-    @Test("Selection failures preserve exact phase images and stop later writes", arguments: SelectionFailure.allCases)
+    @Test("Selection failures preserve exact phase images including any guarded undo", arguments: SelectionFailure.allCases)
     func selectionFailureMatrix(_ failure: SelectionFailure) throws {
         let fixture = try SelectionFixture(failure: failure, verifyLockContention: true)
         defer { fixture.cleanup() }
@@ -794,7 +791,9 @@ struct ClaudeLoginManagerTests {
 
         #expect(exit == failure.expectedExit)
         #expect(fixture.store.updateCount == failure.expectedManagerWrites)
-        #expect(attemptedStates == Array(expectedStates.dropFirst().prefix(failure.expectedManagerWrites)))
+        var expectedAttempts = Array(expectedStates.dropFirst().prefix(failure.expectedManagerWrites - (failure.restored ? 1 : 0)))
+        if failure.restored { expectedAttempts.append(expectedStates[1]) }
+        #expect(attemptedStates == expectedAttempts)
         #expect(durableState == expectedStates[failure.expectedDurableStateIndex])
         if let operationID {
             #expect(UUID(uuidString: operationID)?.uuidString == operationID)
@@ -803,12 +802,13 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.resources.secureRoot == expectedRoots.secure)
         #expect(fixture.resources.configurationRoot == expectedRoots.configuration)
         #expect(fixture.resources.events == failure.expectedResourceEvents)
-        #expect(commandEvents == Array(fixture.expectedBoundaryEvents.prefix(failure.expectedBoundaryEventCount)))
+        let forward = Array(fixture.expectedBoundaryEvents.prefix(failure.expectedBoundaryEventCount))
+        #expect(commandEvents == forward + failure.expectedUndoBoundaries)
         #expect(fixture.messages == [failure.expectedMessage])
     }
 
-    @Test("The app says a switch was not applied only when Claude's login was not written", arguments: SelectionFailure.allCases)
-    func appSelectionFailuresClaimNoChangeOnlyBeforeWrites(_ failure: SelectionFailure) async throws {
+    @Test("The app reports not applied only before writes or after verified undo", arguments: SelectionFailure.allCases)
+    func appSelectionFailuresReportVerifiedOutcome(_ failure: SelectionFailure) async throws {
         let fixture = try SelectionFixture(failure: failure)
         defer { fixture.cleanup() }
         let securePreimage = fixture.resources.secureRoot
@@ -820,6 +820,11 @@ struct ClaudeLoginManagerTests {
             #expect(result == .recoveryRequired)
         } else if failure.expectedMessage == "Blocked: selection applied but cleanup is uncertain." {
             #expect(result == .postCommitCleanupUncertain)
+        } else if failure.restored {
+            #expect(result == .notApplied(failure.cause))
+            let original = try ClaudeLoginOwnedFields.capture(.init(secure: securePreimage, configuration: configurationPreimage))
+            #expect(try ClaudeLoginOwnedFields.capture(fixture.resources.io.readRoots()) == original)
+            #expect(try fixture.custody.load().journal == nil)
         } else {
             #expect(result == .notApplied(failure == .checkpointReadback ? "ClaudeLoginEnvelopeError.readbackMismatch" : "FixtureError"))
             #expect(failure.expectedResourceEvents.isEmpty)
@@ -840,14 +845,14 @@ struct ClaudeLoginManagerTests {
         let exit = fixture.run(alias: "beta")
         let commandEvents = Array(fixture.boundaryEvents.dropFirst(eventStart))
 
-        #expect(exit == 4)
-        #expect(fixture.resources.readCount == 3)
+        #expect(exit == failure.expectedExit)
+        #expect(fixture.resources.readCount == (failure.restored ? 6 : 4))
         #expect(fixture.resources.configurationRoot == configurationPreimage)
-        #expect(fixture.resources.events == ["secure-write", "secure-readback"])
+        #expect(fixture.resources.events == failure.expectedResourceEvents)
         #expect(!commandEvents.contains("replace-configuration"))
-        #expect(commandEvents.suffix(3) == ["replace-secure", "process-6", "read-roots"])
-        #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
-        #expect(fixture.messages == ["Recovery required before selecting another alias."])
+        #expect(commandEvents.prefix(19).suffix(3) == ["replace-secure", "process-6", "read-roots"])
+        #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == failure.expectedPhase)
+        #expect(fixture.messages == [failure.expectedMessage])
     }
 
     @Test("Command persistence records verified custody before an extra read fails", arguments: SelectionFailure.certaintyReadCases)
@@ -860,9 +865,9 @@ struct ClaudeLoginManagerTests {
         let commandEvents = Array(fixture.boundaryEvents.dropFirst(eventStart))
 
         #expect(exit == failure.expectedExit)
-        #expect(fixture.store.readCount == failure.failedRead)
+        #expect(fixture.store.readCount == (failure.restored ? 11 : failure.failedRead))
         #expect(fixture.store.updateCount == failure.expectedManagerWrites)
-        #expect(commandEvents.last == "manager-read")
+        #expect(commandEvents[failure.expectedBoundaryEventCount - 1] == "manager-read")
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == failure.expectedPhase)
         #expect(fixture.messages == [failure.expectedMessage])
     }
@@ -935,10 +940,11 @@ struct ClaudeLoginManagerTests {
 
         let throwing = try SelectionFixture(failure: .secureWrite, verifyLockContention: true)
         defer { throwing.cleanup() }
-        #expect(throwing.run(alias: "beta") == 4)
+        #expect(throwing.run(alias: "beta") == 3)
         #expect(throwing.boundaryEvents.contains("replace-secure"))
         #expect(!throwing.boundaryEvents.contains("replace-configuration"))
-        #expect(!throwing.boundaryEvents.contains("process-8"))
+        #expect(throwing.boundaryEvents.contains("process-8"))
+        #expect(try throwing.custody.load().journal == nil)
         throwing.cleanup()
     }
 
@@ -3242,7 +3248,7 @@ enum SelectionFailure: CaseIterable {
     case commitWrite, commitReadback, clearWrite, clearReadback, finalProcess
     case preparePostVerificationRead, commitPostVerificationRead
 
-    static let journalCases: [Self] = [.rootsChanged, .secureWrite, .configurationWrite]
+    static let journalCases: [Self] = [.secureVerificationMismatch, .combinedVerification, .secureReadback, .configurationReadback]
     static let securePostimageCases: [Self] = [.secureVerificationMismatch, .secureVerificationRead]
     static let certaintyReadCases: [Self] = [.preparePostVerificationRead, .commitPostVerificationRead]
 
@@ -3261,10 +3267,28 @@ enum SelectionFailure: CaseIterable {
         switch self { case .checkpointWrite: 1; case .prepareWrite: 2; case .commitWrite: 3; case .clearWrite: 4; default: nil }
     }
     var mutatesBeforeFailure: Bool { self == .checkpointReadback || self == .prepareReadback || self == .commitReadback || self == .clearReadback }
-    var expectedExit: Int32 { switch self { case .checkpointWrite, .checkpointReadback, .prepareWrite, .prepareReadback: 3; case .commitPostVerificationRead, .clearWrite, .clearReadback, .finalProcess: 3; default: 4 } }
-    var expectedManagerWrites: Int { failedUpdate ?? (failedRead.map { [3: 1, 6: 2, 7: 2, 9: 3, 10: 3, 12: 4][$0]! } ?? (self == .finalProcess ? 4 : 2)) }
-    var expectedDurableStateIndex: Int {
+    var restored: Bool {
         switch self {
+        case .prepareReadback, .preparePostVerificationRead, .rootsChanged, .secureWrite,
+             .secureVerificationRead, .configurationWrite, .commitWrite: true
+        default: false
+        }
+    }
+    var cause: String {
+        switch self {
+        case .prepareReadback: "ClaudeLoginEnvelopeError.readbackMismatch"
+        case .rootsChanged: "ClaudeLoginSelectionError.changedRoots"
+        default: "FixtureError"
+        }
+    }
+    var expectedExit: Int32 { Self.journalCases.contains(self) || self == .commitReadback ? 4 : 3 }
+    var expectedManagerWrites: Int {
+        let forward = failedUpdate ?? (failedRead.map { [3: 1, 6: 2, 7: 2, 9: 3, 10: 3, 12: 4][$0]! } ?? (self == .finalProcess ? 4 : 2))
+        return forward + (restored ? 1 : 0)
+    }
+    var expectedDurableStateIndex: Int {
+        if restored { return 1 }
+        return switch self {
         case .checkpointWrite: 0
         case .checkpointReadback, .prepareWrite: 1
         case .commitReadback, .commitPostVerificationRead, .clearWrite: 3
@@ -3293,9 +3317,47 @@ enum SelectionFailure: CaseIterable {
         }
     }
     var expectedPhase: ClaudeLoginJournalPhase? {
-        switch self { case .checkpointWrite: nil; case .checkpointReadback: nil; case .prepareWrite: nil; case .prepareReadback: .pending; case .commitReadback, .commitPostVerificationRead, .clearWrite: .committed; case .clearReadback, .finalProcess: nil; default: .pending }
+        switch expectedDurableStateIndex { case 2: .pending; case 3: .committed; default: nil }
     }
+    var expectedUndoBoundaries: [String] {
+        switch self {
+        case .prepareWrite, .commitReadback: return ["manager-read"]
+        case .checkpointWrite, .checkpointReadback, .commitPostVerificationRead, .clearWrite, .clearReadback, .finalProcess: return []
+        default: break
+        }
+        var check = switch self {
+        case .prepareReadback, .preparePostVerificationRead: 5
+        case .rootsChanged: 6
+        case .configurationWrite, .configurationReadback, .combinedVerification: 8
+        case .commitWrite: 10
+        default: 7
+        }
+        var events = ["manager-read", "process-\(check)", "read-roots"]
+        if self == .secureVerificationMismatch || self == .combinedVerification { return events }
+        if undoesSecure {
+            check += 1
+            events += ["replace-secure", "process-\(check)"]
+            if self == .secureReadback { return events }
+            events.append("read-roots")
+        }
+        if undoesConfiguration {
+            check += 1
+            events += ["replace-configuration", "process-\(check)"]
+            if self == .configurationReadback { return events }
+            events.append("read-roots")
+        }
+        return events + ["read-roots", "manager-read", "process-\(check + 1)", "manager-update",
+                         "manager-read", "manager-read", "process-\(check + 2)"]
+    }
+    var undoesSecure: Bool {
+        [.secureReadback, .secureVerificationRead, .configurationWrite, .configurationReadback, .commitWrite].contains(self)
+    }
+    var undoesConfiguration: Bool { self == .configurationReadback || self == .commitWrite }
     var expectedResourceEvents: [String] {
+        forwardResourceEvents + (undoesSecure ? ["secure-write", "secure-readback"] : [])
+            + (undoesConfiguration ? ["configuration-write", "configuration-readback"] : [])
+    }
+    private var forwardResourceEvents: [String] {
         switch self {
         case .checkpointWrite, .checkpointReadback, .prepareWrite, .prepareReadback, .preparePostVerificationRead, .rootsChanged: []
         case .secureWrite: ["secure-write"]
@@ -3305,7 +3367,14 @@ enum SelectionFailure: CaseIterable {
         default: ["secure-write", "secure-readback", "configuration-write", "configuration-readback"]
         }
     }
-    var expectedMessage: String { expectedExit == 4 ? "Recovery required before selecting another alias." : expectedPhase == .committed || self == .clearReadback || self == .finalProcess ? "Blocked: selection applied but cleanup is uncertain." : "Blocked: credential backend unavailable." }
+    var expectedMessage: String {
+        if expectedExit == 4 { return "Recovery required. Run aic recover to check the pending switch." }
+        if restored { return "Not switched. Claude's login was restored. Cause: \(cause)." }
+        if expectedPhase == .committed || self == .clearReadback || self == .finalProcess {
+            return "Blocked: selection applied but cleanup is uncertain."
+        }
+        return "Blocked: credential backend unavailable."
+    }
 }
 
 enum DirectPersistenceCertaintyFailure: CaseIterable {
@@ -3317,7 +3386,7 @@ enum DirectPersistenceCertaintyFailure: CaseIterable {
     var expectedPhase: ClaudeLoginJournalPhase { self == .preparationPostguard ? .pending : .committed }
     var expectedMessage: String {
         self == .preparationPostguard
-            ? "Recovery required before selecting another alias."
+            ? "Recovery required. Run aic recover to check the pending switch."
             : "Blocked: selection applied but cleanup is uncertain."
     }
 }
@@ -3397,7 +3466,7 @@ enum DeadOutgoingCredentials: CaseIterable {
     }
 }
 
-private final class SelectionDataStore: ClaudeLoginDataStore {
+final class SelectionDataStore: ClaudeLoginDataStore {
     var data: Data
     let failure: SelectionFailure?
     private(set) var readCount = 0
@@ -3439,7 +3508,7 @@ private struct GuardedSelectionDataStore: ClaudeLoginDataStore {
     func update(data: Data) throws { try guardMutation(); try store.update(data: data) }
 }
 
-private final class MemorySelectionResources {
+final class MemorySelectionResources {
     var secureRoot: String
     var configurationRoot: String
     var events: [String] = []
@@ -3448,6 +3517,9 @@ private final class MemorySelectionResources {
     private(set) var readCount = 0
     var initialReadError: IsolatedKeychainError?
     var changeBeforeSecureWrite = false
+    var beforeConfigurationWrite: () throws -> Void = {}
+    var afterConfigurationWrite: () throws -> Void = {}
+    var elapsed: TimeInterval = 0
     var mismatchAtRead: Int?
 
     init(
@@ -3490,13 +3562,16 @@ private final class MemorySelectionResources {
             replaceConfiguration: { expected, replacement, guardMutation in
                 self.onBoundary("replace-configuration")
                 try guardMutation()
-                guard self.configurationRoot == expected else { throw FixtureError() }
+                try self.beforeConfigurationWrite()
+                guard self.configurationRoot == expected else { throw ProtectedConfigurationError.changedBeforeCommit }
                 self.events.append("configuration-write")
                 if self.failure == .configurationWrite { throw FixtureError() }
                 self.configurationRoot = replacement
+                try self.afterConfigurationWrite()
                 self.events.append("configuration-readback")
                 if self.failure == .configurationReadback { throw FixtureError() }
-            }
+            },
+            now: { self.elapsed }, pause: { self.elapsed += $0 }
         )
     }
 }
@@ -3529,7 +3604,7 @@ private final class SelectionBoundaryProbe {
     }
 }
 
-private final class SelectionFixture {
+final class SelectionFixture {
     let alpha2Secure = #"{"claudeAiOauth":{"accessToken":"A2","refreshToken":"RA2"},"organizationUuid":null,"sentinel":"secure","huge":900719925474099312345}"#
     let alpha2Configuration = #"{"oauthAccount":{"accountUuid":"account-a","future":900719925474099312345},"sentinel":"keep","huge":900719925474099312345,"additionalModelOptionsCache":null,"additionalModelCostsCache":1,"modelAccessCache":2,"orgModelDefaultCache":3,"lastSeenOrgDefaultUpdatedAt":4,"clientDataCache":5,"clientDataCacheSlots":6,"autoCompactWindowsCache":7,"cachedUsageUtilization":8}"#
     let alpha2ConfigurationWithoutCaches = #"{"oauthAccount":{"accountUuid":"account-a","future":900719925474099312345},"sentinel":"keep","huge":900719925474099312345}"#
@@ -3707,7 +3782,9 @@ private final class SelectionFixture {
         default:
             configuration = alpha2Configuration
         }
-        return .init(secure: secure, configuration: configuration)
+        let restored = #"{"oauthAccount":{"accountUuid":"account-a","future":900719925474099312345},"sentinel":"keep","huge":900719925474099312345,"additionalModelCostsCache":1,"additionalModelOptionsCache":null,"autoCompactWindowsCache":7,"cachedUsageUtilization":8,"clientDataCache":5,"clientDataCacheSlots":6,"lastSeenOrgDefaultUpdatedAt":4,"modelAccessCache":2,"orgModelDefaultCache":3}"#
+        return .init(secure: failure.undoesSecure ? alpha2Secure : secure,
+                     configuration: failure.undoesConfiguration ? restored : configuration)
     }
 
     func run(alias: String) -> Int32 {
