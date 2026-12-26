@@ -406,7 +406,11 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.store.updateCount == 0)
         #expect(fixture.resources.readCount == 0)
         #expect(fixture.resources.events.isEmpty)
-        #expect(fixture.messages == ["No pending Claude login switch."])
+        if keepCurrent {
+            #expect(fixture.messages == ["No pending Claude login switch."])
+        } else {
+            #expect(fixture.messages == ["Recovered pending login switch."])
+        }
     }
 
     @Test("Committed cleanup accepts refreshed credentials for the target", arguments: [false, true])

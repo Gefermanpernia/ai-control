@@ -854,7 +854,8 @@ func runClaudeLogins(
             }
         case .recover(let keepCurrent):
             return try backend.perform(command: .recover) {
-                if try !$0.recoverPendingLogin(keepCurrent: keepCurrent) {
+                let recovered = try $0.recoverPendingLogin(keepCurrent: keepCurrent)
+                if keepCurrent && !recovered {
                     output("No pending Claude login switch.")
                 } else if keepCurrent {
                     output("Kept Claude's current login and cleared the pending switch.")
