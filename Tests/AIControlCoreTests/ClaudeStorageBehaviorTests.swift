@@ -226,18 +226,31 @@ struct ClaudeStorageBehaviorTests {
 
     @Test("A running check stays reserved even if five minutes elapse")
     func inProgress() async throws {
-        let fixture = try ProbeFixture(beforeLookup: #"if [ "$which" = standard ]; then /bin/sleep 1; fi"#)
+        let fixture = try ProbeFixture(beforeLookup: #"""
+        if [ "$which" = standard ]; then
+            remaining=300
+            while [ ! -e "$root/release" ]; do
+                [ "$remaining" -gt 0 ] || exit 2
+                /bin/sleep 0.05
+                remaining=$((remaining - 1))
+            done
+        fi
+        """#)
         defer { fixture.cleanup() }
-        let first = Task.detached { fixture.probe.matches(fixture.binary) }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while fixture.runs.isEmpty && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+        async let first = fixture.probe.matches(fixture.binary)
+        do {
+            defer { #expect(FileManager.default.createFile(atPath: fixture.root + "/release", contents: nil)) }
+            let deadline = ContinuousClock.now + .seconds(10)
+            while fixture.runs.isEmpty && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(fixture.runs.count == 1)
+            var concurrent = fixture.probe
+            concurrent.now = { .now + .seconds(301) }
+            #expect(!concurrent.matches(fixture.binary))
         }
-        #expect(fixture.runs.count == 1)
-        var concurrent = fixture.probe
-        concurrent.now = { .now + .seconds(301) }
-        #expect(!concurrent.matches(fixture.binary))
-        #expect(await first.value)
+        let accepted = await first
+        #expect(accepted)
         #expect(fixture.runs.count == 3)
     }
 
