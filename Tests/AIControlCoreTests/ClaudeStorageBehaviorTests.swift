@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import os
+#endif
 import Testing
 @testable import AIControlCore
 
@@ -225,7 +228,7 @@ struct ClaudeStorageBehaviorTests {
     }
 
     @Test("A running check stays reserved even if five minutes elapse")
-    func inProgress() async throws {
+    func inProgress() throws {
         let fixture = try ProbeFixture(beforeLookup: #"""
         if [ "$which" = standard ]; then
             remaining=300
@@ -237,19 +240,27 @@ struct ClaudeStorageBehaviorTests {
         fi
         """#)
         defer { fixture.cleanup() }
-        async let first = fixture.probe.matches(fixture.binary)
+        // A blocking probe must not occupy the cooperative thread needed to release it.
+        let result = OSAllocatedUnfairLock(initialState: false)
+        let finished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            let accepted = fixture.probe.matches(fixture.binary)
+            result.withLock { $0 = accepted }
+            finished.signal()
+        }
         do {
             defer { #expect(FileManager.default.createFile(atPath: fixture.root + "/release", contents: nil)) }
             let deadline = ContinuousClock.now + .seconds(10)
             while fixture.runs.isEmpty && ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
+                Thread.sleep(forTimeInterval: 0.01)
             }
             #expect(fixture.runs.count == 1)
             var concurrent = fixture.probe
             concurrent.now = { .now + .seconds(301) }
             #expect(!concurrent.matches(fixture.binary))
         }
-        let accepted = await first
+        try #require(finished.wait(timeout: .now() + 25) == .success)
+        let accepted = result.withLock { $0 }
         #expect(accepted)
         #expect(fixture.runs.count == 3)
     }
