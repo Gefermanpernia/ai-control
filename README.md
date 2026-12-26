@@ -368,9 +368,16 @@ and the account profile in `~/.claude.json`. A switch:
 
 Before touching anything, AI Control checks that the installed Claude Code stores
 its login the way reviewed builds do, and refuses configuration overrides,
-alternate authentication and legacy credential files. When a Claude Code update
-changes how it stores its login, switching stops with a message until an AI Control
-release has reviewed that version.
+alternate authentication and legacy credential files. It first checks a digest of
+the login storage code against reviewed versions. Linux uses only this check.
+
+On macOS, if an update no longer matches a reviewed digest, AI Control runs
+`claude auth status` with an empty temporary home. The sandbox blocks network
+access, writes to your home, access to Keychain folders and security services,
+and execution of the real `security` tool. A stand-in `security` tool records
+requests it receives, not every blocked attempt. The account and service must
+match for the default settings, a custom configuration directory and an invalid
+username. AI Control remembers conclusive results until the executable changes.
 
 **Codex CLI** keeps everything in `~/.codex/auth.json`. A switch re-saves the
 outgoing login (Codex rotates refresh tokens), then replaces the file in one
@@ -395,8 +402,8 @@ change — stops the switch before it writes anything.
 - On Windows only WSL 2 is supported; Claude Code and Codex installed directly on
   Windows are not managed.
 - Claude Code must come from the native installer; other installs are refused.
-- When a Claude Code update changes how logins are stored, switching stops until
-  the new build is reviewed.
+- If AI Control can't verify where a Claude Code build stores its login, it
+  refuses both account switching and usage checks for Claude Code.
 - Codex logins stored in the Keychain instead of `auth.json` are not supported.
 - OpenCode Go's usage endpoint is not documented by OpenCode; if it changes, its
   monitor shows an error until AI Control is updated.
