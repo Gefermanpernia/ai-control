@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/Gefermanpernia/ai-control/compare/v0.5.2...v0.5.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **claude-login:** recognize repackaged Claude Code builds by their Keychain lookups ([#106](https://github.com/Gefermanpernia/ai-control/issues/106)) ([39c007b](https://github.com/Gefermanpernia/ai-control/commit/39c007b45b48f778f79d2e1a9581858b9d1ab89e))
+
 ## [0.5.2](https://github.com/Gefermanpernia/ai-control/compare/v0.5.1...v0.5.2) (2026-10-15)
 
 
