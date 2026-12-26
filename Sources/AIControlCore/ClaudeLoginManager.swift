@@ -28,14 +28,9 @@ struct ClaudeLoginSnapshot: Equatable, Sendable {
         let configuration = try ScopedJSON(configurationRoot)
         let credentials = secure.presence(of: "claudeAiOauth")
         let account = configuration.presence(of: "oauthAccount")
-        guard case .value(let accountRaw) = account else { throw Error.missingAccount }
-        let accountObject = try ScopedJSON(accountRaw)
-        guard let accountUUID = string(accountObject.presence(of: "accountUuid")), !accountUUID.isEmpty else {
-            throw Error.ambiguousIdentity
-        }
-        let accountOrganization = string(accountObject.presence(of: "organizationUuid"))
+        let identity = try configuredIdentity(account)
         let secureOrganization = secure.presence(of: "organizationUuid")
-        if let secureValue = string(secureOrganization), secureValue != accountOrganization {
+        if let secureValue = string(secureOrganization), secureValue != identity.organizationUUID {
             throw Error.identityDisagreement
         }
         return Self(
@@ -43,9 +38,18 @@ struct ClaudeLoginSnapshot: Equatable, Sendable {
             oauthAccount: account,
             organizationUUID: secureOrganization,
             trustedDeviceToken: secure.presence(of: "trustedDeviceToken"),
-            identity: .init(accountUUID: accountUUID, organizationUUID: accountOrganization),
+            identity: identity,
             usability: isDead(credentials) ? .reLoginNeeded : .usable
         )
+    }
+
+    fileprivate static func configuredIdentity(_ account: JSONPresence) throws -> ClaudeLoginIdentity {
+        guard case .value(let accountRaw) = account else { throw Error.missingAccount }
+        let accountObject = try ScopedJSON(accountRaw)
+        guard let accountUUID = string(accountObject.presence(of: "accountUuid")), !accountUUID.isEmpty else {
+            throw Error.ambiguousIdentity
+        }
+        return .init(accountUUID: accountUUID, organizationUUID: string(accountObject.presence(of: "organizationUuid")))
     }
 
     private static func string(_ presence: JSONPresence) -> String? {
@@ -132,6 +136,7 @@ struct ClaudeLoginResourceIO {
 
 enum ClaudeLoginSelectionError: Error, Equatable {
     case unavailable, unknownAlias, reLoginNeeded, ambiguousOutgoing, changedRoots, cleanupUncertain
+    case mixedLogin
     case restored(String)
 }
 
@@ -286,6 +291,15 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             try processPreflight.requireQuiescent()
             var roots = try resources.readRoots()
             try validateSelectionRoots(roots)
+            // Check each store separately before snapshot validation can reject conflicting organizations.
+            if keepCurrent, journal.phase == .pending, journal.source != journal.target {
+                let fields = try ClaudeLoginOwnedFields.capture(roots)
+                let identity = try ClaudeLoginSnapshot.configuredIdentity(fields.configuration["oauthAccount"] ?? .missing)
+                if (fields.secure == journal.after.secure && identity == state.snapshots[journal.source]?.identity)
+                    || (fields.secure == journal.before.secure && identity == state.snapshots[journal.target]?.identity) {
+                    throw ClaudeLoginSelectionError.mixedLogin
+                }
+            }
             if keepCurrent || journal.phase == .committed {
                 let current = try ClaudeLoginSnapshot.capture(
                     secureRoot: roots.secure, configurationRoot: roots.configuration
@@ -324,6 +338,8 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             }
             state.journal = nil
             try persist(state, permitsJournal: true)
+        } catch ClaudeLoginSelectionError.mixedLogin {
+            throw ClaudeLoginSelectionError.mixedLogin
         } catch {
             throw ClaudeLoginEnvelopeError.recoveryRequired
         }
@@ -337,6 +353,13 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
         var current = roots
         let target = restoring ? journal.before : journal.after
         let deadline = resources.now() + 3
+        func verify() throws {
+            let verified = try resources.readRoots()
+            try validateSelectionRoots(verified)
+            guard try ClaudeLoginOwnedFields.capture(verified) == target else {
+                throw ClaudeLoginEnvelopeError.readbackMismatch
+            }
+        }
         while true {
             try validateSelectionRoots(current)
             let fields = try ClaudeLoginOwnedFields.capture(current)
@@ -351,25 +374,23 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
                 changes = target.configuration
             }
             let replacement = try ScopedJSON(current.configuration).replacing(changes)
-            let mismatch: Error
             do {
                 try resources.replaceConfiguration(current.configuration, replacement, processPreflight.requireQuiescent)
-                mismatch = ClaudeLoginEnvelopeError.readbackMismatch
             } catch ProtectedConfigurationError.changedBeforeCommit {
                 let remaining = deadline - resources.now()
                 guard remaining > 0 else { throw ProtectedConfigurationError.changedBeforeCommit }
                 resources.pause(min(0.1, remaining))
                 guard resources.now() < deadline else { throw ProtectedConfigurationError.changedBeforeCommit }
                 current = try resources.readRoots()
+                guard resources.now() < deadline else { throw ProtectedConfigurationError.changedBeforeCommit }
                 continue
             } catch ProtectedConfigurationError.indeterminateAfterCommit {
-                // Never replay a rename. Keep its original cause if the owned fields didn't stick.
-                mismatch = ProtectedConfigurationError.indeterminateAfterCommit
+                // Never replay a rename. Keep its original cause unless we can verify the result.
+                do { try verify() }
+                catch { throw ProtectedConfigurationError.indeterminateAfterCommit }
+                return
             }
-            let verified = try resources.readRoots()
-            try validateSelectionRoots(verified)
-            guard try ClaudeLoginOwnedFields.capture(verified) == target else { throw mismatch }
-            return
+            return try verify()
         }
     }
 
@@ -865,6 +886,9 @@ func runClaudeLogins(
                 return 0
             }
         }
+    } catch ClaudeLoginSelectionError.mixedLogin {
+        output("Recovery required. Claude's login stores belong to different accounts. Run aic recover.")
+        return 4
     } catch ClaudeLoginEnvelopeError.recoveryRequired {
         switch command {
         case .use, .list: output("Recovery required. Run aic recover to check the pending switch.")

@@ -381,7 +381,9 @@ field matches neither recorded value.
 
 When you see **Recovery required**, run `aic recover`. If it refuses, sign in
 again with Claude for the account you want, then run `aic recover --keep-current`.
-This requires a readable, usable login. It clears the journal without writing
+This requires a readable, usable login. If the Keychain and configuration match
+different accounts from the pending switch, `--keep-current` refuses; run
+`aic recover` instead. Otherwise it clears the journal without writing
 either login store and marks the matching saved account as active, or none if
 it isn't saved. Automatic checks and `aic use` never choose this option.
 

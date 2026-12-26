@@ -62,6 +62,27 @@ struct ClaudeSwitchConcurrencyTests {
         #expect(state.lastSelectedHint == "alpha")
     }
 
+    @Test("A slow retry read cannot start a late switch or undo write", arguments: [false, true])
+    func slowRetryRead(undo: Bool) throws {
+        let fixture = try SelectionFixture(failure: undo ? .commitWrite : nil)
+        defer { fixture.cleanup() }
+        let roots = fixture.resources
+        let conflict = undo ? 2 : 1
+        var attempts = 0
+        roots.beforeConfigurationWrite = { [unowned roots] in
+            attempts += 1
+            if attempts == conflict {
+                roots.configurationRoot += " "
+                roots.beforeRead = { [unowned roots] in roots.elapsed += 3 }
+            }
+        }
+        #expect(fixture.run(alias: "beta") == (undo ? 4 : 3))
+        #expect(attempts == conflict)
+        #expect(roots.secureRoot == fixture.alpha2Secure)
+        #expect(roots.configurationRoot == (undo ? fixture.betaConfiguration : fixture.alpha2Configuration) + " ")
+        #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == (undo ? .pending : nil))
+    }
+
     @Test("An unrelated write after rename does not invalidate a verified switch")
     func afterRename() throws {
         let fixture = try SelectionFixture()
@@ -76,14 +97,20 @@ struct ClaudeSwitchConcurrencyTests {
         #expect(try fixture.custody.load().activeAlias == "beta")
     }
 
-    @Test("A post-rename write that restores the old account keeps the original cause after undo")
-    func revertedAfterRename() async throws {
+    @Test("A reverted or unreadable post-rename result keeps the original cause after undo", arguments: [false, true])
+    func revertedAfterRename(readFails: Bool) async throws {
         let fixture = try SelectionFixture()
         defer { fixture.cleanup() }
         let roots = fixture.resources
         let reverted = fixture.alpha2Configuration + "\n"
         roots.afterConfigurationWrite = { [unowned roots] in
             roots.configurationRoot = reverted
+            if readFails {
+                roots.beforeRead = { [unowned roots] in
+                    roots.beforeRead = {}
+                    throw IsolatedKeychainError.missing
+                }
+            }
             throw ProtectedConfigurationError.indeterminateAfterCommit
         }
         let result = await fixture.runApp { await $0.use(alias: "beta") }
@@ -162,6 +189,41 @@ struct ClaudeSwitchConcurrencyTests {
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
         #expect(fixture.runRecovery() == 0)
         #expect(try fixture.custody.load().journal == nil)
+    }
+
+    @Test("Keep-current accepts matching stores and leaves mixed accounts for plain recovery",
+          arguments: [false, true], [false, true])
+    func keepRecordedLogin(secureTarget: Bool, configuredTarget: Bool) throws {
+        let fixture = try SelectionFixture()
+        defer { fixture.cleanup() }
+        let pending = try fixture.preparePendingRecovery()
+        let roots = fixture.resources
+        if !secureTarget { roots.secureRoot = fixture.alpha2Secure }
+        if !configuredTarget { roots.configurationRoot = fixture.alpha2ConfigurationWithoutCaches }
+        let original = try roots.io.readRoots()
+        let mixed = secureTarget != configuredTarget
+        #expect(fixture.runRecovery(keepCurrent: true) == (mixed ? 4 : 0))
+        #expect(roots.events.isEmpty)
+        #expect(try roots.io.readRoots() == original)
+        if mixed {
+            #expect(fixture.messages == ["Recovery required. Claude's login stores belong to different accounts. Run aic recover."])
+            #expect(try fixture.custody.loadRecoveryRecord() == pending)
+            #expect(fixture.runRecovery() == 0)
+            #expect(try ClaudeLoginOwnedFields.capture(roots.io.readRoots()) == pending.journal?.before)
+        }
+        let state = try fixture.custody.load()
+        #expect(state.journal == nil)
+        #expect(state.activeAlias == (secureTarget && configuredTarget ? "beta" : "alpha"))
+    }
+
+    @Test("Keep-current accepts a pending switch to the same account")
+    func keepSameAccount() throws {
+        let fixture = try SelectionFixture()
+        defer { fixture.cleanup() }
+        _ = try fixture.preparePendingRecovery(targetAlias: "alpha")
+        #expect(fixture.runRecovery(keepCurrent: true) == 0)
+        #expect(fixture.resources.events.isEmpty)
+        #expect(try fixture.custody.load().activeAlias == "alpha")
     }
 
     @Test("Explicit keep-current clears only the journal and corrects the active hint", arguments: [true, false])

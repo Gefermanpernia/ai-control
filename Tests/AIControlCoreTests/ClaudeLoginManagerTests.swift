@@ -3534,6 +3534,7 @@ final class MemorySelectionResources {
     var initialReadError: IsolatedKeychainError?
     var changeBeforeSecureWrite = false
     private var configurationAttempts = 0
+    var beforeRead: () throws -> Void = {}
     var beforeConfigurationWrite: () throws -> Void = {}
     var afterConfigurationWrite: () throws -> Void = {}
     var elapsed: TimeInterval = 0
@@ -3554,6 +3555,7 @@ final class MemorySelectionResources {
             readRoots: {
                 self.onBoundary(self.readCount == 0 ? "capture-roots" : "read-roots")
                 self.readCount += 1
+                try self.beforeRead()
                 if self.readCount == 1, let error = self.initialReadError { throw error }
                 if self.failure == .rootsChanged, self.readCount == 2 { self.secureRoot += " " }
                 if self.failure == .secureVerificationRead, self.readCount == 3 { throw FixtureError() }
@@ -3826,17 +3828,17 @@ final class SelectionFixture {
         )
     }
 
-    func preparePendingRecovery() throws -> ClaudeLoginState {
+    func preparePendingRecovery(targetAlias: String = "beta") throws -> ClaudeLoginState {
         var state = try custody.load()
-        guard let target = state.snapshots["beta"] else { throw FixtureError() }
         let before = try ClaudeLoginOwnedFields.capture(.init(
             secure: resources.secureRoot, configuration: resources.configurationRoot
         ))
         state.snapshots["alpha"] = try ClaudeLoginSnapshot.capture(
             secureRoot: resources.secureRoot, configurationRoot: resources.configurationRoot
         )
+        guard let target = state.snapshots[targetAlias] else { throw FixtureError() }
         state.journal = .init(
-            operationID: UUID().uuidString, source: "alpha", target: "beta", before: before,
+            operationID: UUID().uuidString, source: "alpha", target: targetAlias, before: before,
             after: .target(target), phase: .pending
         )
         try custody.save(state, permitsJournal: true)
