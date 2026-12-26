@@ -5,7 +5,7 @@
 #   aic save <name>   save the login Claude is using now
 #   aic use <name>    switch Claude to a saved login
 #   aic login <name> [email]  sign in to another Claude account and save it
-#   aic list | rename <name> <new-name> | recover | renew <name>
+#   aic list | rename <name> <new-name> | recover [--keep-current] | renew <name>
 #   aic usage                 usage of every saved Claude and Codex login
 #   aic status [--json] [--usage]   machine-readable login status
 #   aic settings [set <key> <value>]  show or change refresh and automatic switching options

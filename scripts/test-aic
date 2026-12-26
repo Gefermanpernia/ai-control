@@ -61,7 +61,9 @@ if "$aic" codex login test > "$root/output" 2> "$root/error"; then
     echo 'Custom Windows mount Codex unexpectedly succeeded' >&2; exit 1
 fi
 [ ! -s "$root/output" ] && grep -q 'inside WSL on Windows' "$root/error" || exit 1
-checks=7
+output=$("$aic" recover --keep-current)
+[ "$output" = 'engine:claude-login recover --keep-current' ] || { printf 'Unexpected recovery output: %s\n' "$output" >&2; exit 1; }
+checks=8
 # aic hands its engine to the terminal UI. An installed aic starts the real UI, so only the checkout runs this.
 if [ -z "${AIC_UNDER_TEST:-}" ]; then
     # shellcheck disable=SC2016 # the fake UI must print its own $AIC_ENGINE at run time
@@ -73,6 +75,6 @@ if [ -z "${AIC_UNDER_TEST:-}" ]; then
     [ "$output" = "tui-engine:$root/engine" ] || { printf 'Unexpected UI engine: %s\n' "$output" >&2; exit 1; }
     output=$(AIC_ENGINE=/custom/engine "$aic" tui)
     [ "$output" = "tui-engine:/custom/engine" ] || { printf 'AIC_ENGINE was not kept: %s\n' "$output" >&2; exit 1; }
-    checks=9
+    checks=10
 fi
 printf 'scripts/test-aic: %s login checks passed\n' "$checks"

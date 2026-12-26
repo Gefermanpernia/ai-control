@@ -140,7 +140,8 @@ protocol ClaudeLoginBackend {
     func currentSnapshot() throws -> ClaudeLoginSnapshot
     func saveState(_ state: ClaudeLoginState) throws
     func selectAlias(_ alias: String) throws
-    func recoverPendingLogin() throws
+    /// Returns false if there was no journal to resolve.
+    func recoverPendingLogin(keepCurrent: Bool) throws -> Bool
     /// For `.use`, any error other than `ClaudeLoginEnvelopeError.recoveryRequired` or
     /// `ClaudeLoginSelectionError.cleanupUncertain` means the live login was not written, or verified as restored.
     func perform(command: ClaudeLoginBackendCommand, operation: (any ClaudeLoginBackend) throws -> Int32) throws -> Int32
@@ -150,7 +151,7 @@ enum ClaudeLoginBackendCommand { case save, list, use, recover }
 
 extension ClaudeLoginBackend {
     func selectAlias(_: String) throws { throw ClaudeLoginSelectionError.unavailable }
-    func recoverPendingLogin() throws { throw ClaudeLoginSelectionError.unavailable }
+    func recoverPendingLogin(keepCurrent: Bool) throws -> Bool { throw ClaudeLoginSelectionError.unavailable }
     func perform(
         command: ClaudeLoginBackendCommand,
         operation: (any ClaudeLoginBackend) throws -> Int32
@@ -226,6 +227,7 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
         state.journal = journal
         let pending = state
         var prepared = false
+        var secureWriteAttempted = false
         var committed = false
         do {
             try persist(state, permitsJournal: true) { prepared = true }
@@ -236,6 +238,7 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
                 throw ClaudeLoginSelectionError.changedRoots
             }
             let secure = try ScopedJSON(roots.secure).replacing(journal.after.secure)
+            secureWriteAttempted = true
             try resources.replaceSecure(roots.secure, secure, processPreflight.requireQuiescent)
             try writeConfiguration(resources, roots: resources.readRoots(), journal: journal, restoring: false)
             try processPreflight.requireQuiescent()
@@ -255,31 +258,49 @@ final class GuardedClaudeLoginBackend: ClaudeLoginBackend {
             guard var durable = try? custody.loadRecoveryRecord() else { throw ClaudeLoginEnvelopeError.recoveryRequired }
             if !prepared && durable.journal == nil { throw error }
             guard durable == pending else { throw ClaudeLoginEnvelopeError.recoveryRequired }
-            try recover(&durable, resources: resources)
+            if secureWriteAttempted {
+                try recover(&durable, resources: resources)
+            } else {
+                // No login write was attempted. A concurrent refresh belongs to Claude, not our undo.
+                durable.journal = nil
+                do { try persist(durable, permitsJournal: true) }
+                catch { throw ClaudeLoginEnvelopeError.recoveryRequired }
+            }
             throw ClaudeLoginSelectionError.restored(ClaudeLoginAppAdapter.causeName(error))
         }
     }
 
-    func recoverPendingLogin() throws {
+    func recoverPendingLogin(keepCurrent: Bool) throws -> Bool {
         var state = try loadState()
-        guard state.journal != nil else { return }
+        guard state.journal != nil else { return false }
         guard let resources = selectionResources else { throw ClaudeLoginEnvelopeError.recoveryRequired }
-        try recover(&state, resources: resources)
+        try recover(&state, resources: resources, keepCurrent: keepCurrent)
+        return true
     }
 
-    private func recover(_ state: inout ClaudeLoginState, resources: ClaudeLoginResourceIO) throws {
+    private func recover(
+        _ state: inout ClaudeLoginState, resources: ClaudeLoginResourceIO, keepCurrent: Bool = false
+    ) throws {
         guard let journal = state.journal else { return }
         do {
             try processPreflight.requireQuiescent()
             var roots = try resources.readRoots()
             try validateSelectionRoots(roots)
-            let latest = try ClaudeLoginOwnedFields.capture(roots)
-            if journal.phase == .committed {
-                guard latest == journal.after else { throw ClaudeLoginEnvelopeError.readbackMismatch }
+            if keepCurrent || journal.phase == .committed {
+                let current = try ClaudeLoginSnapshot.capture(
+                    secureRoot: roots.secure, configurationRoot: roots.configuration
+                )
+                guard current.usability == .usable else { throw ClaudeLoginEnvelopeError.recoveryRequired }
+                if keepCurrent {
+                    state.activeAlias = state.snapshots.first { $0.value.identity == current.identity }?.key
+                } else if current.identity != state.snapshots[journal.target]?.identity {
+                    throw ClaudeLoginEnvelopeError.recoveryRequired
+                }
                 state.journal = nil
                 try persist(state, permitsJournal: true)
                 return
             }
+            let latest = try ClaudeLoginOwnedFields.capture(roots)
             let secureChanges = try recoveryChanges(
                 latest.secure, before: journal.before.secure, after: journal.after.secure
             )
@@ -674,6 +695,8 @@ actor ClaudeLoginAppAdapter {
         return status == 0
     }
 
+    static let recoveryGuidance = "Recovery required. Sign in again with Claude for the account you want, then run aic recover --keep-current."
+
     func recoverIfPending() -> ClaudeLoginAppResult {
         let result = list()
         guard result == .recoveryRequired else { return result }
@@ -683,7 +706,7 @@ actor ClaudeLoginAppAdapter {
     func recover() -> ClaudeLoginAppResult {
         guard let backend = backend() else { return .backendUnavailable }
         do {
-            _ = try backend.perform(command: .recover) { try $0.recoverPendingLogin(); return 0 }
+            _ = try backend.perform(command: .recover) { _ = try $0.recoverPendingLogin(keepCurrent: false); return 0 }
             return .recoveryChecked
         } catch { return failure(error) }
     }
@@ -718,12 +741,13 @@ private enum ClaudeLoginCommand {
     case use(String)
     case rename(String, String)
     case checkpoint
-    case recover
+    case recover(keepCurrent: Bool)
 
     init?(arguments: [String]) {
         switch arguments {
         case ["claude-login", "list"]: self = .list
-        case ["claude-login", "recover"]: self = .recover
+        case ["claude-login", "recover"]: self = .recover(keepCurrent: false)
+        case ["claude-login", "recover", "--keep-current"]: self = .recover(keepCurrent: true)
         case ["claude-login", "checkpoint"]: self = .checkpoint
         case let arguments where arguments.count == 4 && arguments[0] == "claude-login" && arguments[1] == "rename":
             guard Self.valid(arguments[2]), Self.valid(arguments[3]) else { return nil }
@@ -784,7 +808,7 @@ func runClaudeLogins(
         return 0
     }
     guard let command = ClaudeLoginCommand(arguments: arguments) else {
-        output("Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover")
+        output("Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover [--keep-current]")
         return 2
     }
     let backend = makeBackend()
@@ -828,17 +852,22 @@ func runClaudeLogins(
                 output("Renamed alias \(alias) to \(newAlias).")
                 return 0
             }
-        case .recover:
+        case .recover(let keepCurrent):
             return try backend.perform(command: .recover) {
-                try $0.recoverPendingLogin()
-                output("Recovered pending login switch.")
+                if try !$0.recoverPendingLogin(keepCurrent: keepCurrent) {
+                    output("No pending Claude login switch.")
+                } else if keepCurrent {
+                    output("Kept Claude's current login and cleared the pending switch.")
+                } else {
+                    output("Recovered pending login switch.")
+                }
                 return 0
             }
         }
     } catch ClaudeLoginEnvelopeError.recoveryRequired {
         switch command {
         case .use, .list: output("Recovery required. Run aic recover to check the pending switch.")
-        case .recover: output("Recovery required; recovery did not complete.")
+        case .recover: output(ClaudeLoginAppAdapter.recoveryGuidance)
         default: output("Recovery required before saving an alias.")
         }
         return 4
@@ -849,7 +878,7 @@ func runClaudeLogins(
         if case .use(let alias) = command { output("Re-login needed before selecting alias \(alias).") }
         return 5
     } catch ClaudeLoginSelectionError.restored(let cause) {
-        output("Not switched. Claude's login was restored. Cause: \(cause).")
+        output("Not switched. Claude's login was unchanged or restored. Cause: \(cause).")
         return 3
     } catch ClaudeLoginSelectionError.cleanupUncertain {
         output("Blocked: selection applied but cleanup is uncertain.")

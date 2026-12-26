@@ -6,6 +6,19 @@ import Testing
 @testable import AIControlCore
 
 struct ClaudeSwitchConcurrencyTests {
+    @Test("A refresh before the Keychain write needs only journal cleanup")
+    func refreshBeforeWrite() throws {
+        let fixture = try SelectionFixture(verifyLockContention: true)
+        defer { fixture.cleanup() }
+        fixture.resources.mismatchAtRead = 2
+        #expect(fixture.run(alias: "beta") == 3)
+        #expect(fixture.messages == ["Not switched. Claude's login was unchanged or restored. Cause: ClaudeLoginSelectionError.changedRoots."])
+        #expect(fixture.resources.events.isEmpty)
+        #expect(fixture.resources.secureRoot == fixture.alpha2Secure.replacingOccurrences(of: #""A2""#, with: #""X""#))
+        #expect(fixture.resources.configurationRoot == fixture.alpha2Configuration)
+        #expect(try fixture.custody.load().journal == nil)
+    }
+
     @Test("A switch rebases only its own keys after unrelated writes", arguments: [1, 5])
     func concurrentSettings(writes: Int) throws {
         let fixture = try SelectionFixture(verifyLockContention: true)
@@ -98,6 +111,23 @@ struct ClaudeSwitchConcurrencyTests {
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
     }
 
+    @Test("A different account appearing during an undo retry is never overwritten")
+    func foreignLoginDuringUndo() throws {
+        let fixture = try SelectionFixture(failure: .commitWrite)
+        defer { fixture.cleanup() }
+        let roots = fixture.resources
+        let other = fixture.betaConfiguration.replacingOccurrences(of: "account-b", with: "account-c")
+        var attempts = 0
+        roots.beforeConfigurationWrite = { [unowned roots] in
+            attempts += 1
+            if attempts == 2 { roots.configurationRoot = other }
+        }
+        #expect(fixture.run(alias: "beta") == 4)
+        #expect(attempts == 2)
+        #expect(roots.configurationRoot == other)
+        #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
+    }
+
     @Test("Undo after a failed commit also rebases concurrent settings under the original lock")
     func concurrentUndo() throws {
         let fixture = try SelectionFixture(failure: .commitWrite, verifyLockContention: true)
@@ -106,11 +136,13 @@ struct ClaudeSwitchConcurrencyTests {
         var attempts = 0
         roots.beforeConfigurationWrite = { [unowned roots] in
             attempts += 1
-            if attempts == 2 { roots.configurationRoot += "\n" }
+            // Spend most of the switch budget, then most of the undo's separate budget.
+            if !attempts.isMultiple(of: 29) { roots.configurationRoot += "\n" }
         }
         #expect(fixture.run(alias: "beta") == 3)
-        #expect(attempts == 3)
-        #expect(fixture.messages == ["Not switched. Claude's login was restored. Cause: FixtureError."])
+        #expect(attempts == 58)
+        #expect(roots.elapsed >= 5.5 && roots.elapsed <= 6)
+        #expect(fixture.messages == ["Not switched. Claude's login was unchanged or restored. Cause: FixtureError."])
         #expect(roots.secureRoot == fixture.alpha2Secure)
         #expect(roots.configurationRoot.hasSuffix("\n"))
         let restored = try ClaudeLoginOwnedFields.capture(roots.io.readRoots())
@@ -130,6 +162,48 @@ struct ClaudeSwitchConcurrencyTests {
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
         #expect(fixture.runRecovery() == 0)
         #expect(try fixture.custody.load().journal == nil)
+    }
+
+    @Test("Explicit keep-current clears only the journal and corrects the active hint", arguments: [true, false])
+    func keepCurrent(saved: Bool) throws {
+        let fixture = try SelectionFixture(verifyLockContention: true)
+        defer { fixture.cleanup() }
+        var expected = try fixture.preparePendingRecovery()
+        let roots = fixture.resources
+        roots.secureRoot = fixture.betaSecure.replacingOccurrences(of: "RB", with: "rotated")
+        if !saved { roots.configurationRoot = fixture.betaConfiguration.replacingOccurrences(of: "account-b", with: "account-c") }
+        let original = try roots.io.readRoots()
+        #expect(fixture.runRecovery() == 4)
+        #expect(try fixture.custody.loadRecoveryRecord() == expected)
+        #expect(fixture.runRecovery(keepCurrent: true) == 0)
+        #expect(fixture.messages.last == "Kept Claude's current login and cleared the pending switch.")
+        expected.journal = nil
+        expected.activeAlias = saved ? "beta" : nil
+        #expect(try fixture.custody.load() == expected)
+        #expect(roots.events.isEmpty)
+        #expect(try roots.io.readRoots() == original)
+    }
+
+    @Test("Keep-current refuses an unusable or unreadable login without clearing the journal", arguments: [true, false])
+    func keepCurrentRefusesInvalidLogin(unreadable: Bool) throws {
+        let fixture = try SelectionFixture()
+        defer { fixture.cleanup() }
+        let pending = try fixture.preparePendingRecovery()
+        if unreadable { fixture.resources.initialReadError = .missing }
+        else { fixture.resources.secureRoot = DeadOutgoingCredentials.empty.secureRoot }
+        #expect(fixture.runRecovery(keepCurrent: true) == 4)
+        #expect(try fixture.custody.loadRecoveryRecord() == pending)
+        #expect(fixture.resources.events.isEmpty)
+    }
+
+    @Test("Keep-current uses the same recovery preflight before reading the login")
+    func keepCurrentPreflight() throws {
+        let fixture = try SelectionFixture(failedProcessCheck: 1)
+        defer { fixture.cleanup() }
+        let pending = try fixture.preparePendingRecovery()
+        #expect(fixture.runRecovery(keepCurrent: true) == 3)
+        #expect(fixture.resources.readCount == 0)
+        #expect(try fixture.custody.loadRecoveryRecord() == pending)
     }
 
     @Test("Use and automatic checks recover interrupted switches first, but never guess at a refresh",

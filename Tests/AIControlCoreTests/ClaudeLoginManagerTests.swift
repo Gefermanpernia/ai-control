@@ -179,7 +179,7 @@ struct ClaudeLoginManagerTests {
 
         #expect(exit == 2)
         #expect(backendCreations == 0)
-        #expect(messages == ["Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover"])
+        #expect(messages == ["Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover [--keep-current]"])
     }
 
     @Test("Aliases with a trailing newline are rejected by commands and the envelope")
@@ -216,7 +216,7 @@ struct ClaudeLoginManagerTests {
         #expect(backend.savedStates.count == 1)
         #expect(messages == [
             "Renamed alias alpha to gamma.", "Blocked: alias beta is already saved.", "Blocked: alias is not saved.",
-            "Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover"
+            "Usage: AIControl claude-login save <alias> | list | use <alias> | rename <alias> <new-alias> | recover [--keep-current]"
         ])
     }
 
@@ -392,29 +392,35 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.runRecovery() == 4)
         #expect(fixture.resources.events.isEmpty)
         #expect(try fixture.custody.loadRecoveryRecord().journal?.phase == .pending)
-        #expect(fixture.messages == ["Recovery required; recovery did not complete."])
+        #expect(fixture.messages == ["Recovery required. Sign in again with Claude for the account you want, then run aic recover --keep-current."])
     }
 
-    @Test("Recovery with no journal has no resource writes")
-    func recoveryWithoutJournalIsSafe() throws {
+    @Test("Recovery with no journal has no resource writes", arguments: [false, true])
+    func recoveryWithoutJournalIsSafe(keepCurrent: Bool) throws {
         let fixture = try SelectionFixture()
         defer { fixture.cleanup() }
         let expectedState = try fixture.custody.load()
 
-        #expect(fixture.runRecovery() == 0)
+        #expect(fixture.runRecovery(keepCurrent: keepCurrent) == 0)
         #expect(try fixture.custody.load() == expectedState)
+        #expect(fixture.store.updateCount == 0)
+        #expect(fixture.resources.readCount == 0)
         #expect(fixture.resources.events.isEmpty)
-        #expect(fixture.messages == ["Recovered pending login switch."])
+        #expect(fixture.messages == ["No pending Claude login switch."])
     }
 
-    @Test("Recovery clears a committed journal only after verifying owned after-images")
-    func recoveryClearsVerifiedCommittedJournalWithoutResourceWrites() throws {
+    @Test("Committed cleanup accepts refreshed credentials for the target", arguments: [false, true])
+    func recoveryClearsVerifiedCommittedJournalWithoutResourceWrites(refreshed: Bool) throws {
         let fixture = try SelectionFixture()
         defer { fixture.cleanup() }
         var expectedState = try fixture.preparePendingRecovery()
         expectedState.activeAlias = "beta"
         expectedState.journal?.phase = .committed
         try fixture.custody.save(expectedState, permitsJournal: true)
+        if refreshed {
+            fixture.resources.secureRoot = fixture.betaSecure.replacingOccurrences(of: "RB", with: "rotated")
+            fixture.resources.configurationRoot = try ScopedJSON(fixture.betaConfiguration).replacing(["modelAccessCache": .value("1")])
+        }
         let managerWrites = fixture.store.updateCount
         let expectedRoots = ClaudeLoginRoots(
             secure: fixture.resources.secureRoot,
@@ -431,17 +437,19 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.messages == ["Recovered pending login switch."])
     }
 
-    @Test("Committed recovery mismatch retains the journal without resource writes")
-    func recoveryRetainsMismatchedCommittedJournalWithoutRollback() throws {
+    @Test("Committed cleanup refuses another identity or unusable credentials", arguments: [false, true])
+    func recoveryRetainsMismatchedCommittedJournalWithoutRollback(unusable: Bool) throws {
         let fixture = try SelectionFixture()
         defer { fixture.cleanup() }
         var committed = try fixture.preparePendingRecovery()
         committed.activeAlias = "beta"
         committed.journal?.phase = .committed
         try fixture.custody.save(committed, permitsJournal: true)
-        fixture.resources.secureRoot = try ScopedJSON(fixture.resources.secureRoot).replacing([
-            "trustedDeviceToken": .value(#""external""#)
-        ])
+        if unusable {
+            fixture.resources.secureRoot = DeadOutgoingCredentials.empty.secureRoot
+        } else {
+            fixture.resources.configurationRoot = fixture.betaConfiguration.replacingOccurrences(of: "account-b", with: "account-c")
+        }
         let managerWrites = fixture.store.updateCount
         let securePreimage = fixture.resources.secureRoot
         let configurationPreimage = fixture.resources.configurationRoot
@@ -452,7 +460,7 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.resources.configurationRoot == configurationPreimage)
         #expect(fixture.resources.events.isEmpty)
         #expect(try fixture.custody.loadRecoveryRecord() == committed)
-        #expect(fixture.messages == ["Recovery required; recovery did not complete."])
+        #expect(fixture.messages == ["Recovery required. Sign in again with Claude for the account you want, then run aic recover --keep-current."])
     }
 
     @Test("Recovery refuses a root race without overwriting the external change")
@@ -478,7 +486,7 @@ struct ClaudeLoginManagerTests {
         #expect(fixture.runRecovery() == 4)
         #expect(fixture.resources.events.count == (failedCheck - 3) * 2)
         #expect(try fixture.custody.loadRecoveryRecord() == pending)
-        #expect(fixture.messages == ["Recovery required; recovery did not complete."])
+        #expect(fixture.messages == ["Recovery required. Sign in again with Claude for the account you want, then run aic recover --keep-current."])
     }
 
     @Test("Recovery holds its lock through real callbacks then releases and cleans only its owned directory")
@@ -511,7 +519,7 @@ struct ClaudeLoginManagerTests {
             ? try fixture.custody.loadRecoveryRecord()
             : try ClaudeLoginEnvelopeCodec().decode(fixture.store.data)
         #expect((durable.journal != nil) == testCase.retainsJournal)
-        #expect(fixture.messages == ["Recovery required; recovery did not complete."])
+        #expect(fixture.messages == ["Recovery required. Sign in again with Claude for the account you want, then run aic recover --keep-current."])
     }
 
     @Test("Recovery distinguishes a missing manager item from existing journal-free state without creating either")
@@ -3196,7 +3204,7 @@ private struct AppResultBackend: ClaudeLoginBackend {
         if let selectionError { throw selectionError }
         if cleanupUncertain { throw ClaudeLoginSelectionError.cleanupUncertain }
     }
-    func recoverPendingLogin() throws {}
+    func recoverPendingLogin(keepCurrent: Bool) throws -> Bool { true }
 }
 
 #if os(macOS)
@@ -3332,6 +3340,10 @@ enum SelectionFailure: CaseIterable {
         case .commitWrite: 10
         default: 7
         }
+        if self == .prepareReadback || self == .preparePostVerificationRead || self == .rootsChanged {
+            return ["manager-read", "manager-read", "process-\(check)", "manager-update",
+                    "manager-read", "manager-read", "process-\(check + 1)"]
+        }
         var events = ["manager-read", "process-\(check)", "read-roots"]
         if self == .secureVerificationMismatch || self == .combinedVerification { return events }
         if undoesSecure {
@@ -3369,7 +3381,7 @@ enum SelectionFailure: CaseIterable {
     }
     var expectedMessage: String {
         if expectedExit == 4 { return "Recovery required. Run aic recover to check the pending switch." }
-        if restored { return "Not switched. Claude's login was restored. Cause: \(cause)." }
+        if restored { return "Not switched. Claude's login was unchanged or restored. Cause: \(cause)." }
         if expectedPhase == .committed || self == .clearReadback || self == .finalProcess {
             return "Blocked: selection applied but cleanup is uncertain."
         }
@@ -3517,6 +3529,7 @@ final class MemorySelectionResources {
     private(set) var readCount = 0
     var initialReadError: IsolatedKeychainError?
     var changeBeforeSecureWrite = false
+    private var configurationAttempts = 0
     var beforeConfigurationWrite: () throws -> Void = {}
     var afterConfigurationWrite: () throws -> Void = {}
     var elapsed: TimeInterval = 0
@@ -3562,6 +3575,8 @@ final class MemorySelectionResources {
             replaceConfiguration: { expected, replacement, guardMutation in
                 self.onBoundary("replace-configuration")
                 try guardMutation()
+                self.configurationAttempts += 1
+                try #require(self.configurationAttempts <= 100, "Configuration retries exceeded the fixture safety cap")
                 try self.beforeConfigurationWrite()
                 guard self.configurationRoot == expected else { throw ProtectedConfigurationError.changedBeforeCommit }
                 self.events.append("configuration-write")
@@ -3826,11 +3841,11 @@ final class SelectionFixture {
         return state
     }
 
-    func runRecovery() -> Int32 {
+    func runRecovery(keepCurrent: Bool = false) -> Int32 {
         boundaryProbe.isCommandRunning = true
         defer { boundaryProbe.isCommandRunning = false }
         return runClaudeLogins(
-            arguments: ["claude-login", "recover"], makeBackend: { scopedBackend },
+            arguments: ["claude-login", "recover"] + (keepCurrent ? ["--keep-current"] : []), makeBackend: { scopedBackend },
             output: { messages.append($0) }, runGUI: {}
         )
     }

@@ -242,7 +242,9 @@ final class ControlStore: ObservableObject {
         case .reLoginNeeded:
             return .init(text: "\(name) needs a new login. Sign in with Claude, then save it again.", offersRecovery: false)
         case .recoveryRequired:
-            return .init(text: "Claude's switch could not be verified. Run recovery to check the pending switch.", offersRecovery: true)
+            let message = alias == nil ? ClaudeLoginAppAdapter.recoveryGuidance
+                : "Claude's switch could not be verified. Run recovery to check the pending switch."
+            return .init(text: message, offersRecovery: true)
         case .backendUnavailable:
             return .init(text: "Claude login switching is not available in this build.", offersRecovery: false)
         case .postCommitCleanupUncertain:
@@ -377,16 +379,23 @@ final class ControlStore: ObservableObject {
         isLoadingClaudeUsage = true
         return Task { @MainActor [claudeAdapter] in
             defer { isLoadingClaudeUsage = false }
-            let loaded = await claudeAdapter.usage()
-            claudeUsage = loaded
+            claudeUsage = await claudeAdapter.usage()
             guard !isDemo, claudeActivity == .idle else { return }
             let current = settingsSource()
             guard current.switching(.claude), !background || current.backgroundRefreshActive else { return }
             claudeActivity = .loading
             defer { claudeActivity = .idle }
             var provider = AutoSwitchProvider.claude(claudeAdapter)
-            // A pending journal blocked the initial usage load. Fetch again only after recovery.
-            if !loaded.isEmpty { provider.usage = { loaded } }
+            // A switch can be interrupted during the initial load, even if it returned usage.
+            provider.recoverPending = { @MainActor [self] in
+                let result = await claudeAdapter.recoverIfPending()
+                if result == .recoveryChecked {
+                    await applyClaudeList()
+                    claudeUsage = await claudeAdapter.usage()
+                }
+                return result
+            }
+            provider.usage = { await self.claudeUsage }
             await applyAutoSwitch(provider, settings: current)
         }
     }

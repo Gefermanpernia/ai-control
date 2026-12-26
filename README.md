@@ -259,6 +259,7 @@ Everything in the menu is also available from the terminal:
 | `aic usage` | Usage of every saved account |
 | `aic renew <name>` / `aic codex renew <name>` | Renew a saved account's login now |
 | `aic recover` | Finish or undo an interrupted Claude switch |
+| `aic recover --keep-current` | Clear a pending switch without changing Claude's current login |
 | `aic status --json [--usage]` | Saved accounts, and optionally their usage, as JSON for scripts |
 | `aic settings` | Show the refresh and automatic switching options |
 | `aic settings set <option> <value>` | Change one of them (see below) |
@@ -366,15 +367,23 @@ and the account profile in `~/.claude.json`. A switch:
 - records the old and new login fields in a journal before writing either one.
 
 If another Claude process changes unrelated settings, AI Control retries on the
-latest file for up to about three seconds. If the switch still fails, it tries
-to restore the previous login immediately. **Not switched** means the login
-was left alone or verified as restored. The saved accounts remain available.
+latest file. It allows about three seconds for the switch and up to three more
+for the undo, which starts immediately if needed. **Not switched** means AI
+Control left the login alone or verified that it restored it. The saved accounts
+remain available.
 
 After an interruption, `aic use`, an enabled automatic switch check, and
-`aic recover` first undo a pending switch or verify a committed one. If a login
-field matches neither recorded value (for example, after a token refresh), AI
-Control keeps the journal rather than overwriting the new login. When you see
-**Recovery required**, pause other Claude activity and run `aic recover`.
+`aic recover` first undo a pending switch or verify a committed one. For a
+committed switch, AI Control clears the journal without changing the login if
+the target account is still configured and the login is usable, even if Claude
+refreshed its tokens. During an undo, AI Control keeps the journal if a login
+field matches neither recorded value.
+
+When you see **Recovery required**, run `aic recover`. If it refuses, sign in
+again with Claude for the account you want, then run `aic recover --keep-current`.
+This requires a readable, usable login. It clears the journal without writing
+either login store and marks the matching saved account as active, or none if
+it isn't saved. Automatic checks and `aic use` never choose this option.
 
 `aic list`, `aic status --json` and priority order changes never run recovery.
 While recovery is pending, `aic list` exits 4 and status reports
